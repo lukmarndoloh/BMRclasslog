@@ -1,11 +1,37 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig} from 'vite';
+import { defineConfig, Plugin } from 'vite';
+
+const APP_BUILD_ID = new Date().toISOString();
+
+function versionManifestPlugin(): Plugin {
+  const payload = JSON.stringify({ buildId: APP_BUILD_ID, builtAt: APP_BUILD_ID });
+  return {
+    name: 'version-manifest',
+    configureServer(server) {
+      server.middlewares.use('/version.json', (_req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.end(payload);
+      });
+    },
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'version.json',
+        source: payload,
+      });
+    },
+  };
+}
 
 export default defineConfig(() => {
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), versionManifestPlugin()],
+    define: {
+      'import.meta.env.VITE_APP_BUILD_ID': JSON.stringify(APP_BUILD_ID),
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname || '.'),

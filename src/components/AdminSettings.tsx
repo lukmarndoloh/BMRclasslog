@@ -117,6 +117,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
   const [isCreatingSheet, setIsCreatingSheet] = useState<boolean>(false);
   const [sheetSuccessMessage, setSheetSuccessMessage] = useState<string | null>(null);
   const [isExportingGas, setIsExportingGas] = useState<boolean>(false);
+  const [isSyncingToCloud, setIsSyncingToCloud] = useState<boolean>(false);
 
   // In-app Confirmation Modal State (Avoids iframe window.confirm block)
   const [confirmModal, setConfirmModal] = useState<{
@@ -430,9 +431,14 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       showToast('มีวิชานี้อยู่ในระบบแล้ว', 'error');
       return;
     }
-    setSubjects([...subjects, newSubjectName.trim()]);
+    const nextSubjects = [...subjects, newSubjectName.trim()];
+    setSubjects(nextSubjects);
     setNewSubjectName('');
-    showToast('เพิ่มวิชาเรียบร้อย');
+    saveSchoolConfigToFirestore({
+      subjects: nextSubjects,
+      dataVersion: new Date().toISOString(),
+    }).catch(() => {});
+    showToast('เพิ่มวิชาเรียบร้อยและอัปเดตให้ครูทุกคนแล้ว');
   };
 
   const handleDeleteSubject = (subj: string) => {
@@ -443,7 +449,12 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       confirmText: 'ยืนยันลบวิชา',
       isDanger: true,
       onConfirm: () => {
-        setSubjects((prev) => prev.filter((s) => s !== subj));
+        const nextSubjects = subjects.filter((s) => s !== subj);
+        setSubjects(nextSubjects);
+        saveSchoolConfigToFirestore({
+          subjects: nextSubjects,
+          dataVersion: new Date().toISOString(),
+        }).catch(() => {});
         setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         showToast(`ลบวิชา "${subj}" เรียบร้อยแล้ว`);
       },
@@ -1746,18 +1757,48 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
               </div>
             </div>
 
-            <div className="pt-2 border-t border-slate-100">
-              <label className="block font-semibold text-slate-700 mb-1 flex items-center gap-1.5">
-                <Shield className="w-3.5 h-3.5 text-indigo-600" />
-                รหัสผ่านสำหรับเข้าหน้าแอดมิน (Admin PIN):
-              </label>
-              <input
-                type="password"
-                maxLength={6}
-                value={config.adminPin}
-                onChange={(e) => setConfig({ ...config, adminPin: e.target.value })}
-                className="w-36 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-center font-mono tracking-widest text-sm"
-              />
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1 flex items-center gap-1.5">
+                  <Shield className="w-3.5 h-3.5 text-indigo-600" />
+                  รหัสผ่านสำหรับเข้าหน้าแอดมิน (Admin PIN):
+                </label>
+                <input
+                  type="password"
+                  maxLength={6}
+                  value={config.adminPin}
+                  onChange={(e) => setConfig({ ...config, adminPin: e.target.value })}
+                  className="w-36 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-center font-mono tracking-widest text-sm"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const dataVersion = new Date().toISOString();
+                    await saveSchoolConfigToFirestore({
+                      ...config,
+                      subjects,
+                      periods,
+                      classrooms,
+                      dataVersion,
+                    });
+                    fetch('/api/config', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ ...config, dataVersion }),
+                    }).catch(() => {});
+                    showToast('บันทึกข้อมูลโรงเรียนและอัปเดตให้ครูทุกคนเรียบร้อยแล้ว!');
+                  } catch (e: any) {
+                    showToast(`บันทึกไม่สำเร็จ: ${e.message}`, 'error');
+                  }
+                }}
+                className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-sm transition active:scale-95 flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>บันทึกข้อมูลโรงเรียนขึ้นระบบกลาง</span>
+              </button>
             </div>
           </div>
         </div>
@@ -1829,6 +1870,61 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                   <span>เลือกไฟล์เพื่อกู้คืน (.json)</span>
                 </button>
               </div>
+            </div>
+
+            {/* Broadcast Master Data Update to All Users */}
+            <div className="p-4 rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50 border border-emerald-200 space-y-2.5 text-xs">
+              <div className="flex items-start gap-2.5">
+                <RefreshCw className="w-5 h-5 text-emerald-700 flex-shrink-0 mt-0.5" />
+                <div>
+                  <h4 className="font-bold text-emerald-950 text-sm">
+                    3. เผยแพร่ข้อมูลล่าสุดให้ครูทุกคนทันที (Broadcast Master Data)
+                  </h4>
+                  <p className="text-[11px] text-emerald-800 mt-0.5 leading-relaxed">
+                    เมื่อแอดมินอัปเดตรายชื่อนักเรียน ครู รายวิชา คาบเรียน หรือการตั้งค่าโรงเรียน ให้กดปุ่มนี้เพื่อส่งข้อมูลชุดล่าสุดขึ้นระบบกลาง ให้เครื่องของครูทุกคนอัปเดตตรงกันทันทีโดยไม่กระทบประวัติการสอนเดิม
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isSyncingToCloud}
+                onClick={async () => {
+                  setIsSyncingToCloud(true);
+                  try {
+                    const dataVersion = new Date().toISOString();
+                    await Promise.all([
+                      saveStudentsToFirestore(students, 'lukmarn.doloh@bangmaruad.ac.th'),
+                      saveTeachersToFirestore(teachers, 'lukmarn.doloh@bangmaruad.ac.th'),
+                      saveSchoolConfigToFirestore({
+                        ...config,
+                        subjects,
+                        periods,
+                        classrooms,
+                        dataVersion,
+                      }),
+                    ]);
+                    fetch('/api/students', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ students, updatedBy: 'lukmarn.doloh@bangmaruad.ac.th' }),
+                    }).catch(() => {});
+                    fetch('/api/teachers', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ teachers }),
+                    }).catch(() => {});
+                    showToast('ส่งข้อมูลชุดล่าสุดขึ้นระบบกลางให้ครูทุกคนเรียบร้อยแล้ว!');
+                  } catch (e: any) {
+                    showToast(`อัปเดตไม่สำเร็จ: ${e?.message || 'เกิดข้อผิดพลาด'}`, 'error');
+                  } finally {
+                    setIsSyncingToCloud(false);
+                  }
+                }}
+                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl flex items-center gap-1.5 shadow-sm active:scale-95 transition cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-4 h-4 ${isSyncingToCloud ? 'animate-spin' : ''}`} />
+                <span>{isSyncingToCloud ? 'กำลังส่งข้อมูลขึ้นระบบกลาง...' : 'อัปเดตข้อมูลกลางให้ผู้ใช้ทุกคนทันที'}</span>
+              </button>
             </div>
 
             {/* Export for Google Apps Script (script.google.com) */}

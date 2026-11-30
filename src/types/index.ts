@@ -81,4 +81,8 @@ export interface AppConfig {
   approverPosition?: string; // เช่น รองผู้อำนวยการโรงเรียนบ้านบางมะรวด
   approverSignatureUrl?: string; // ลายเซ็นผู้รับรอง
   logsClearedAt?: string;
+  subjects?: string[];
+  periods?: Period[];
+  classrooms?: Classroom[];
+  dataVersion?: string;
 }

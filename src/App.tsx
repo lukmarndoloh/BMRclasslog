@@ -179,6 +179,7 @@ export default function App() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authErrorMessage, setAuthErrorMessage] = useState<string | null>(null);
+  const [hasNewVersion, setHasNewVersion] = useState<boolean>(false);
 
   // Check if current user is the administrator (นายลุกมาน ดอเลาะ)
   const ADMIN_EMAIL = 'lukmarn.doloh@bangmaruad.ac.th';
@@ -746,14 +747,59 @@ export default function App() {
     }
   }, [isAdmin]);
 
+  // Check for newly deployed app versions (/version.json) on mount and tab focus
+  useEffect(() => {
+    const currentBuildId = (import.meta as any).env?.VITE_APP_BUILD_ID;
+    if (!currentBuildId) return;
+
+    let lastCheckedAt = 0;
+    const checkAppVersion = async () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const now = Date.now();
+      if (now - lastCheckedAt < 60000) return;
+      lastCheckedAt = now;
+      try {
+        const res = await fetch(`/version.json?t=${now}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.buildId && data.buildId !== currentBuildId) {
+          setHasNewVersion(true);
+        }
+      } catch {
+        // Ignore offline/network version check error
+      }
+    };
+
+    const timer = setTimeout(checkAppVersion, 4000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        checkAppVersion();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
   // Real-time Cloud Synchronization via Google Cloud Firestore & Central API (mount once)
   useEffect(() => {
-    // 1. Real-time subscription to central school config in Firestore
+    // 1. Real-time subscription to central school config & master lists in Firestore
     const unsubConfig = subscribeSchoolConfig((cloudConfig) => {
       if (cloudConfig) {
         if (cloudConfig.logsClearedAt) {
           applyClearTimestamp(cloudConfig.logsClearedAt);
           reconcileLogsState();
+        }
+        if (Array.isArray(cloudConfig.subjects) && cloudConfig.subjects.length > 0) {
+          setSubjects(cloudConfig.subjects);
+        }
+        if (Array.isArray(cloudConfig.periods) && cloudConfig.periods.length > 0) {
+          setPeriods(cloudConfig.periods);
+        }
+        if (Array.isArray(cloudConfig.classrooms) && cloudConfig.classrooms.length > 0) {
+          setClassrooms(cloudConfig.classrooms);
         }
         setConfig((prev) => ({
           ...prev,
@@ -762,9 +808,13 @@ export default function App() {
           sheetName: cloudConfig.sheetName || prev.sheetName,
           schoolName: cloudConfig.schoolName || prev.schoolName,
           subDistrict: cloudConfig.subDistrict || prev.subDistrict,
+          developerName: cloudConfig.developerName || prev.developerName,
+          approverName: cloudConfig.approverName || prev.approverName,
+          approverPosition: cloudConfig.approverPosition || prev.approverPosition,
           academicYear: cloudConfig.academicYear || prev.academicYear,
           currentSemester: cloudConfig.currentSemester || prev.currentSemester,
           logsClearedAt: cloudConfig.logsClearedAt || prev.logsClearedAt,
+          dataVersion: cloudConfig.dataVersion || prev.dataVersion,
         }));
       }
     });
@@ -773,11 +823,12 @@ export default function App() {
     const unsubStudents = subscribeStudents((cloudStudents) => {
       if (Array.isArray(cloudStudents) && cloudStudents.length > 0) {
         const cleanCloud = deduplicateStudents(cloudStudents);
+        if (cleanCloud.length === 0) return;
         skipNextStudentPostRef.current = true;
         setStudents((prev) => {
-          if (!isAdminRef.current) return cleanCloud.length >= DEFAULT_STUDENTS.length ? cleanCloud : DEFAULT_STUDENTS;
+          if (!isAdminRef.current) return cleanCloud;
           const cleanPrev = deduplicateStudents(prev);
-          return cleanPrev.length < DEFAULT_STUDENTS.length ? DEFAULT_STUDENTS : cleanPrev;
+          return cleanPrev.length > 0 ? cleanPrev : cleanCloud;
         });
       }
     });
@@ -796,11 +847,12 @@ export default function App() {
     const unsubTeachers = subscribeTeachers((cloudTeachers) => {
       if (Array.isArray(cloudTeachers) && cloudTeachers.length > 0) {
         const dedupedCloud = deduplicateTeachers(cloudTeachers);
+        if (dedupedCloud.length === 0) return;
         skipNextTeacherPostRef.current = true;
         setTeachers((prev) => {
-          if (!isAdminRef.current) return dedupedCloud.length >= DEFAULT_TEACHERS.length ? dedupedCloud : DEFAULT_TEACHERS;
+          if (!isAdminRef.current) return dedupedCloud;
           const cleanPrev = deduplicateTeachers(prev);
-          return cleanPrev.length < DEFAULT_TEACHERS.length ? DEFAULT_TEACHERS : cleanPrev;
+          return cleanPrev.length > 0 ? cleanPrev : dedupedCloud;
         });
       }
     });
@@ -1313,6 +1365,24 @@ export default function App() {
           </div>
         </div>
       </div>
+
+      {/* NEW SYSTEM UPGRADE BANNER */}
+      {hasNewVersion && (
+        <div className="bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-xs px-3 py-2 border-b border-emerald-700">
+          <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">
+              ✨ ระบบมีการอัปเดตเวอร์ชันใหม่เรียบร้อยแล้ว (ข้อมูลที่บันทึกไว้ไม่สูญหาย)
+            </span>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3 py-1 bg-white text-emerald-700 hover:bg-emerald-50 font-bold rounded-lg shadow-xs transition cursor-pointer"
+            >
+              รีเฟรชเพื่อรับอัปเดตทันที
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* FLOATING AUTO-SYNC TOAST NOTIFICATION */}
       {autoSyncState.message && (
