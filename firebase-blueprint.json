@@ -1,0 +1,104 @@
+{
+  "entities": {
+    "SchoolConfig": {
+      "title": "SchoolConfig",
+      "description": "Central school configuration and administrative settings",
+      "type": "object",
+      "properties": {
+        "schoolName": { "type": "string" },
+        "subDistrict": { "type": "string" },
+        "developerName": { "type": "string" },
+        "spreadsheetId": { "type": "string" },
+        "spreadsheetUrl": { "type": "string" },
+        "sheetName": { "type": "string" },
+        "adminPin": { "type": "string" },
+        "allowedDomain": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "approverName": { "type": "string" },
+        "approverPosition": { "type": "string" },
+        "approverSignatureUrl": { "type": "string" },
+        "studentRosterUpdatedAt": { "type": "string" },
+        "logsClearedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["schoolName", "adminEmail"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Student record belonging to a specific classroom",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "code": { "type": "string" },
+        "name": { "type": "string" },
+        "classroomId": { "type": "string" }
+      },
+      "required": ["id", "code", "name", "classroomId"]
+    },
+    "Teacher": {
+      "title": "Teacher",
+      "description": "Teacher profile and homeroom assignment",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "homeroomClassroomId": { "type": "string" },
+        "homeroomClassName": { "type": "string" },
+        "roleTitle": { "type": "string" }
+      },
+      "required": ["id", "name"]
+    },
+    "TeachingLog": {
+      "title": "TeachingLog",
+      "description": "A single teaching session record created by a teacher",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "date": { "type": "string" },
+        "time": { "type": "string" },
+        "periodId": { "type": "number" },
+        "periodName": { "type": "string" },
+        "periodTime": { "type": "string" },
+        "teachingType": { "type": "string" },
+        "substituteForTeacherName": { "type": "string" },
+        "subject": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "classroomName": { "type": "string" },
+        "teacherName": { "type": "string" },
+        "teacherEmail": { "type": "string" },
+        "totalStudents": { "type": "number" },
+        "presentStudents": { "type": "number" },
+        "absentStudentIds": { "type": "array" },
+        "absentStudentNames": { "type": "array" },
+        "topic": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "signatureUrl": { "type": "string" },
+        "syncedToGoogleSheets": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "string" },
+        "sheetDeletePending": { "type": "boolean" }
+      },
+      "required": ["id", "date", "time", "periodId", "subject", "classroomId", "teacherName", "topic"]
+    }
+  },
+  "firestore": {
+    "/school_config/{configId}": {
+      "schema": "SchoolConfig",
+      "description": "Global school settings and master spreadsheet binding"
+    },
+    "/students/{studentId}": {
+      "schema": "Student",
+      "description": "Student roster by classroom managed by admin and linked to teachers"
+    },
+    "/teachers/{teacherId}": {
+      "schema": "Teacher",
+      "description": "Teacher profiles and homeroom assignments"
+    },
+    "/teachingLogs/{logId}": {
+      "schema": "TeachingLog",
+      "description": "Teaching session records saved by teachers and visible to admin"
+    }
+  }
+}

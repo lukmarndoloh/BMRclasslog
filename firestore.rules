@@ -1,0 +1,46 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isBangmaruadEmail() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.matches('.*@bangmaruad[.]ac[.]th$');
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.lower() == 'lukmarn.doloh@bangmaruad.ac.th';
+    }
+
+    // Central school config (shared Google Sheet ID, etc.)
+    match /school_config/{configId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Students roster (managed by admin, readable by all teachers)
+    match /students/{studentId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Teachers list (managed by admin, readable by all teachers)
+    match /teachers/{teacherId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Teaching session logs (created by teachers, readable by all teachers & admin)
+    match /teachingLogs/{logId} {
+      allow read: if true;
+      allow create: if true;
+      allow update, delete: if isBangmaruadEmail() || isAdmin();
+    }
+  }
+}
