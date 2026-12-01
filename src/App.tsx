@@ -36,21 +36,23 @@ import {
 } from './services/firestoreSync';
 import { Navbar } from './components/Navbar';
 import { SecureTeacherLogin } from './components/SecureTeacherLogin';
+import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2 } from 'lucide-react';
 
-const TeacherLogForm = React.lazy(() =>
+const TeacherLogForm = lazyWithRetry(() =>
   import('./components/TeacherLogForm').then((m) => ({ default: m.TeacherLogForm }))
 );
-const TeacherLogHistory = React.lazy(() =>
+const TeacherLogHistory = lazyWithRetry(() =>
   import('./components/TeacherLogHistory').then((m) => ({ default: m.TeacherLogHistory }))
 );
-const AdminDashboard = React.lazy(() =>
+const AdminDashboard = lazyWithRetry(() =>
   import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
 );
-const AdminSettings = React.lazy(() =>
+const AdminSettings = lazyWithRetry(() =>
   import('./components/AdminSettings').then((m) => ({ default: m.AdminSettings }))
 );
-const ShareQrModal = React.lazy(() =>
+const ShareQrModal = lazyWithRetry(() =>
   import('./components/ShareQrModal').then((m) => ({ default: m.ShareQrModal }))
 );
 
@@ -1398,7 +1400,8 @@ export default function App() {
 
       {/* Main Container */}
       <main className="flex-1 w-full max-w-4xl mx-auto px-3 sm:px-4 pt-4">
-        <Suspense fallback={tabFallback}>
+        <ChunkErrorBoundary key={currentTab}>
+          <Suspense fallback={tabFallback}>
           {currentTab === 'form' && (
             <TeacherLogForm
               periods={periods}
@@ -1482,6 +1485,7 @@ export default function App() {
             />
           )}
         </Suspense>
+        </ChunkErrorBoundary>
       </main>
 
       {/* Share / QR Code Modal */}

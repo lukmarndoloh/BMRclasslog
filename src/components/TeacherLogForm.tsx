@@ -27,8 +27,9 @@ import { Period, Classroom, Student, Teacher, TeachingLog, AppConfig } from '../
 import { SignaturePad } from './SignaturePad';
 import { CameraCapture } from './CameraCapture';
 import { appendTeachingLogToSheet, createNewSpreadsheet } from '../services/googleSheets';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 
-const TeachingSummaryModal = React.lazy(() =>
+const TeachingSummaryModal = lazyWithRetry(() =>
   import('./TeachingSummaryModal').then((m) => ({ default: m.TeachingSummaryModal }))
 );
 import {

@@ -28,8 +28,9 @@ import {
 import { TeachingLog, AppConfig, Classroom, Period, Teacher } from '../types';
 import { updateTeachingLogInSheet } from '../services/googleSheets';
 import { TeacherRadarChart } from './TeacherRadarChart';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 
-const DailyReportA4Modal = React.lazy(() =>
+const DailyReportA4Modal = lazyWithRetry(() =>
   import('./DailyReportA4Modal').then((m) => ({ default: m.DailyReportA4Modal }))
 );
 
