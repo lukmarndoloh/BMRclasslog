@@ -121,6 +121,12 @@ export const TeacherLogForm: React.FC<TeacherLogFormProps> = ({
 
   const [selectedSubject, setSelectedSubject] = useState<string>(subjects[0] || 'ภาษาไทย');
   const [selectedClassroomId, setSelectedClassroomId] = useState<string>(classrooms[0]?.id || '');
+
+  useEffect(() => {
+    if (subjects.length > 0 && !subjects.includes(selectedSubject)) {
+      setSelectedSubject(subjects[0]);
+    }
+  }, [subjects, selectedSubject]);
   
   // 3. หัวข้อเรื่องที่สอน (Topic)
   const [topic, setTopic] = useState<string>('');

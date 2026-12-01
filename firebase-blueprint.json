@@ -17,6 +17,13 @@
         "approverName": { "type": "string" },
         "approverPosition": { "type": "string" },
         "approverSignatureUrl": { "type": "string" },
+        "currentSemester": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "subjects": { "type": "array" },
+        "subjectsVersion": { "type": "string" },
+        "periods": { "type": "array" },
+        "classrooms": { "type": "array" },
+        "dataVersion": { "type": "string" },
         "studentRosterUpdatedAt": { "type": "string" },
         "logsClearedAt": { "type": "string" },
         "updatedAt": { "type": "string" }

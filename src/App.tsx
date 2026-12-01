@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, Suspense } from 'react';
 import {
   DEFAULT_PERIODS,
   DEFAULT_SUBJECTS,
+  SUBJECTS_SCHEMA_VERSION,
   DEFAULT_CLASSROOMS,
   DEFAULT_STUDENTS,
   DEFAULT_TEACHERS,
@@ -62,7 +63,7 @@ const STORAGE_KEYS = {
   CLASSROOMS: 'teacher_app_classrooms_v2',
   STUDENTS: 'teacher_app_students_v2',
   TEACHERS: 'teacher_app_teachers_v2',
-  SUBJECTS: 'teacher_app_subjects_v2',
+  SUBJECTS: 'teacher_app_subjects_v3',
   PERIODS: 'teacher_app_periods_v2',
   CONFIG: 'teacher_app_config_v2',
   TEACHER_NAME: 'teacher_app_saved_name_v2',
@@ -164,6 +165,7 @@ export default function App() {
   const skipNextStudentPostRef = useRef<boolean>(true);
   const skipNextTeacherPostRef = useRef<boolean>(true);
   const didMountStorageWriteRef = useRef<boolean>(false);
+  const didMigrateSubjectsToCloudRef = useRef<boolean>(false);
 
   // Auth state (restores optimistically from localStorage on frame 1 so app opens immediately)
   const [googleUser, setGoogleUser] = useState<any>(() => {
@@ -198,6 +200,9 @@ export default function App() {
   });
 
   const [subjects, setSubjects] = useState<string[]>(() => {
+    try {
+      localStorage.removeItem('teacher_app_subjects_v2');
+    } catch {}
     const saved = localStorage.getItem(STORAGE_KEYS.SUBJECTS);
     return saved ? JSON.parse(saved) : DEFAULT_SUBJECTS;
   });
@@ -794,8 +799,17 @@ export default function App() {
           applyClearTimestamp(cloudConfig.logsClearedAt);
           reconcileLogsState();
         }
-        if (Array.isArray(cloudConfig.subjects) && cloudConfig.subjects.length > 0) {
-          setSubjects(cloudConfig.subjects);
+        if (cloudConfig.subjectsVersion === SUBJECTS_SCHEMA_VERSION) {
+          if (Array.isArray(cloudConfig.subjects) && cloudConfig.subjects.length > 0) {
+            setSubjects(cloudConfig.subjects);
+          }
+        } else if (isAdminRef.current && !didMigrateSubjectsToCloudRef.current) {
+          didMigrateSubjectsToCloudRef.current = true;
+          saveSchoolConfigToFirestore({
+            subjects: DEFAULT_SUBJECTS,
+            subjectsVersion: SUBJECTS_SCHEMA_VERSION,
+            dataVersion: new Date().toISOString(),
+          }).catch(() => {});
         }
         if (Array.isArray(cloudConfig.periods) && cloudConfig.periods.length > 0) {
           setPeriods(cloudConfig.periods);
@@ -816,6 +830,7 @@ export default function App() {
           academicYear: cloudConfig.academicYear || prev.academicYear,
           currentSemester: cloudConfig.currentSemester || prev.currentSemester,
           logsClearedAt: cloudConfig.logsClearedAt || prev.logsClearedAt,
+          subjectsVersion: cloudConfig.subjectsVersion || prev.subjectsVersion,
           dataVersion: cloudConfig.dataVersion || prev.dataVersion,
         }));
       }

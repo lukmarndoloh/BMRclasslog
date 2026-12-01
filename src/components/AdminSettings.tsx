@@ -42,6 +42,8 @@ import {
 import {
   DEFAULT_STUDENTS,
   DEFAULT_TEACHERS,
+  DEFAULT_SUBJECTS,
+  SUBJECTS_SCHEMA_VERSION,
   deduplicateStudents,
   sortClassroomStudents,
   stripStudentTitlePrefix,
@@ -436,6 +438,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     setNewSubjectName('');
     saveSchoolConfigToFirestore({
       subjects: nextSubjects,
+      subjectsVersion: SUBJECTS_SCHEMA_VERSION,
       dataVersion: new Date().toISOString(),
     }).catch(() => {});
     showToast('เพิ่มวิชาเรียบร้อยและอัปเดตให้ครูทุกคนแล้ว');
@@ -453,10 +456,31 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
         setSubjects(nextSubjects);
         saveSchoolConfigToFirestore({
           subjects: nextSubjects,
+          subjectsVersion: SUBJECTS_SCHEMA_VERSION,
           dataVersion: new Date().toISOString(),
         }).catch(() => {});
         setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         showToast(`ลบวิชา "${subj}" เรียบร้อยแล้ว`);
+      },
+    });
+  };
+
+  const handleResetDefaultSubjects = () => {
+    setConfirmModal({
+      isOpen: true,
+      title: 'รีเซ็ตรายวิชาเป็นชุดมาตรฐานล่าสุด?',
+      description: `ต้องการอัปเดตรายวิชาเป็นชุดมาตรฐานล่าสุด (${DEFAULT_SUBJECTS.length} วิชา) และเผยแพร่ให้ครูทุกคนทันทีใช่หรือไม่?`,
+      confirmText: 'อัปเดตรายวิชาทันที',
+      isDanger: false,
+      onConfirm: () => {
+        setSubjects(DEFAULT_SUBJECTS);
+        saveSchoolConfigToFirestore({
+          subjects: DEFAULT_SUBJECTS,
+          subjectsVersion: SUBJECTS_SCHEMA_VERSION,
+          dataVersion: new Date().toISOString(),
+        }).catch(() => {});
+        setConfirmModal((prev) => ({ ...prev, isOpen: false }));
+        showToast(`อัปเดตรายวิชาทั้ง ${DEFAULT_SUBJECTS.length} วิชา และเผยแพร่ให้ครูทุกคนเรียบร้อยแล้ว`);
       },
     });
   };
@@ -1370,15 +1394,25 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       {activeTab === 'subjects' && (
         <div className="space-y-4">
           <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm space-y-3">
-            <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-              <BookOpen className="w-4 h-4 text-blue-600" />
-              จัดการรายวิชาที่สอน ({subjects.length} วิชา)
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                <BookOpen className="w-4 h-4 text-blue-600" />
+                จัดการรายวิชาที่สอน ({subjects.length} วิชา)
+              </h3>
+              <button
+                type="button"
+                onClick={handleResetDefaultSubjects}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl flex items-center gap-1 text-[11px] transition cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>รีเซ็ตเป็นรายวิชาหลัก ({DEFAULT_SUBJECTS.length} วิชา)</span>
+              </button>
+            </div>
 
             <form onSubmit={handleAddSubject} className="flex gap-2 text-xs">
               <input
                 type="text"
-                placeholder="ชื่อวิชา เช่น ภาษาอาหรับ, อัลกุรอาน..."
+                placeholder="ชื่อวิชา เช่น ภาษาอาหรับ, อัล-กุรฺอาน..."
                 value={newSubjectName}
                 onChange={(e) => setNewSubjectName(e.target.value)}
                 className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2"
@@ -1780,6 +1814,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                     await saveSchoolConfigToFirestore({
                       ...config,
                       subjects,
+                      subjectsVersion: SUBJECTS_SCHEMA_VERSION,
                       periods,
                       classrooms,
                       dataVersion,
@@ -1898,6 +1933,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                       saveSchoolConfigToFirestore({
                         ...config,
                         subjects,
+                        subjectsVersion: SUBJECTS_SCHEMA_VERSION,
                         periods,
                         classrooms,
                         dataVersion,

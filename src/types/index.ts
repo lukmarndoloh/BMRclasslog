@@ -82,6 +82,7 @@ export interface AppConfig {
   approverSignatureUrl?: string; // ลายเซ็นผู้รับรอง
   logsClearedAt?: string;
   subjects?: string[];
+  subjectsVersion?: string;
   periods?: Period[];
   classrooms?: Classroom[];
   dataVersion?: string;
