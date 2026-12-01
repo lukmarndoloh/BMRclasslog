@@ -269,13 +269,18 @@ export function deduplicateTeachers(list: Teacher[]): Teacher[] {
     if (!existing) {
       map.set(cleanName, t);
     } else {
+      const mergedSignature = existing.signatureUrl || t.signatureUrl;
       // If candidate is a homeroom teacher and existing is not, prioritize homeroom teacher!
       if (t.homeroomClassroomId && !existing.homeroomClassroomId) {
-        map.set(cleanName, t);
+        map.set(cleanName, { ...t, signatureUrl: mergedSignature });
       } else if (!existing.homeroomClassroomId && !t.homeroomClassroomId) {
         if ((t.email || t.roleTitle) && (!existing.email && !existing.roleTitle)) {
-          map.set(cleanName, t);
+          map.set(cleanName, { ...t, signatureUrl: mergedSignature });
+        } else if (mergedSignature && !existing.signatureUrl) {
+          map.set(cleanName, { ...existing, signatureUrl: mergedSignature });
         }
+      } else if (mergedSignature && !existing.signatureUrl) {
+        map.set(cleanName, { ...existing, signatureUrl: mergedSignature });
       }
     }
   }

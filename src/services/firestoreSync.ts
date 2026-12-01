@@ -215,6 +215,7 @@ export function subscribeTeachers(callback: (teachers: Teacher[]) => void): () =
               homeroomClassroomId: data.homeroomClassroomId || undefined,
               homeroomClassName: data.homeroomClassName || undefined,
               roleTitle: data.roleTitle || undefined,
+              signatureUrl: data.signatureUrl || undefined,
             });
           });
           callback(deduplicateTeachers(list));
@@ -272,6 +273,7 @@ export async function saveTeachersToFirestore(
             homeroomClassroomId: t.homeroomClassroomId || '',
             homeroomClassName: t.homeroomClassName || '',
             roleTitle: t.roleTitle || '',
+            signatureUrl: t.signatureUrl || '',
             updatedAt: new Date().toISOString(),
             updatedBy: adminEmail,
           },
@@ -415,6 +417,7 @@ export function subscribeTeachingLogs(
               id: docSnap.id,
               deletedAt: data.deletedAt || data.updatedAt || new Date().toISOString(),
               sheetDeleted: data.sheetDeletePending === false,
+              classroomName: data.classroomName || undefined,
             });
             return;
           }
@@ -469,6 +472,7 @@ export async function fetchTeachingLogsAndTombstonesFromFirestore(): Promise<{
           id: docSnap.id,
           deletedAt: data.deletedAt || data.updatedAt || new Date().toISOString(),
           sheetDeleted: data.sheetDeletePending === false,
+          classroomName: data.classroomName || undefined,
         });
         return;
       }

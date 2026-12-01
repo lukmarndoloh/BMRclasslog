@@ -315,7 +315,12 @@ export const TeacherLogForm: React.FC<TeacherLogFormProps> = ({
         let sheetId = centralSheetId;
         // Only admin can auto-create the central school sheet if not yet set
         if (!sheetId && isAdmin) {
-          const newSheet = await createNewSpreadsheet(accessToken, `บันทึกการสอนคุณครู - ${config.schoolName}`);
+          const newSheet = await createNewSpreadsheet(
+            accessToken,
+            `บันทึกการสอนคุณครู - ${config.schoolName}`,
+            config.sheetName || 'บันทึกการสอน',
+            classrooms.map((c) => c.name)
+          );
           sheetId = newSheet.id;
           onUpdateConfig({
             spreadsheetId: newSheet.id,

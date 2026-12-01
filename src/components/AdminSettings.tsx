@@ -27,11 +27,16 @@ import {
   Code2,
   Copy,
   FileCode2,
+  PenTool,
 } from 'lucide-react';
 import schoolLogo from '../assets/school_logo.png';
 import signatureLukmarn from '../assets/signature_lukmarn.png';
 import { Classroom, Student, Teacher, Period, AppConfig, TeachingLog } from '../types';
-import { createNewSpreadsheet, clearTeachingLogsInSheet } from '../services/googleSheets';
+import {
+  createNewSpreadsheet,
+  clearTeachingLogsInSheet,
+  distributeLogsAcrossClassroomSheets,
+} from '../services/googleSheets';
 import {
   saveStudentsToFirestore,
   saveSchoolConfigToFirestore,
@@ -111,12 +116,16 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
   const [newTeacherEmail, setNewTeacherEmail] = useState<string>('');
   const [newTeacherHomeroom, setNewTeacherHomeroom] = useState<string>(''); // Classroom ID or empty
   const [teacherSearch, setTeacherSearch] = useState<string>('');
+  const [teacherFilterMode, setTeacherFilterMode] = useState<'all' | 'homeroom'>('all');
+  const [uploadingSigTeacherId, setUploadingSigTeacherId] = useState<string | null>(null);
 
   // Add new subject
   const [newSubjectName, setNewSubjectName] = useState<string>('');
 
   // Google Sheet creation state
   const [isCreatingSheet, setIsCreatingSheet] = useState<boolean>(false);
+  const [isDistributingSheets, setIsDistributingSheets] = useState<boolean>(false);
+  const [sheetProgressMsg, setSheetProgressMsg] = useState<string | null>(null);
   const [sheetSuccessMessage, setSheetSuccessMessage] = useState<string | null>(null);
   const [isExportingGas, setIsExportingGas] = useState<boolean>(false);
   const [isSyncingToCloud, setIsSyncingToCloud] = useState<boolean>(false);
@@ -150,6 +159,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
   const studentFileInputRef = useRef<HTMLInputElement | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const teacherSigInputRef = useRef<HTMLInputElement | null>(null);
 
   // Filter & sort students by selected classroom
   const currentClassStudents = students.filter((s) => s.classroomId === selectedClassId);
@@ -375,6 +385,87 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     showToast(`เพิ่มคุณครู ${teacher.name} สำเร็จ`);
   };
 
+  const compressSignatureFile = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์ภาพได้'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('ไฟล์ภาพไม่ถูกต้อง'));
+        img.onload = () => {
+          const maxW = 360;
+          const maxH = 140;
+          let width = img.naturalWidth || img.width || maxW;
+          let height = img.naturalHeight || img.height || maxH;
+          const ratio = Math.min(maxW / width, maxH / height, 1);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(String(reader.result || ''));
+            return;
+          }
+          ctx.clearRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          resolve(canvas.toDataURL('image/png'));
+        };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const persistUpdatedTeachers = async (nextTeachers: Teacher[]) => {
+    setTeachers(nextTeachers);
+    try {
+      localStorage.setItem('teacher_app_teachers_v2', JSON.stringify(nextTeachers));
+    } catch {}
+    await saveTeachersToFirestore(nextTeachers, 'lukmarn.doloh@bangmaruad.ac.th');
+    fetch('/api/teachers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ teachers: nextTeachers }),
+    }).catch(() => {});
+  };
+
+  const handleTeacherSignatureFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetId = uploadingSigTeacherId;
+    e.target.value = '';
+    if (!file || !targetId) return;
+
+    const targetTeacher = teachers.find((t) => t.id === targetId);
+    try {
+      const dataUrl = await compressSignatureFile(file);
+      const nextTeachers = teachers.map((t) =>
+        t.id === targetId ? { ...t, signatureUrl: dataUrl } : t
+      );
+      await persistUpdatedTeachers(nextTeachers);
+      showToast(`บันทึกลายเซ็นของ "${targetTeacher?.name || 'คุณครู'}" และซิงค์ขึ้นระบบเรียบร้อยแล้ว!`);
+    } catch (err: any) {
+      showToast(`อัปโหลดลายเซ็นไม่สำเร็จ: ${err?.message || 'ไฟล์ภาพไม่รองรับ'}`, 'error');
+    } finally {
+      setUploadingSigTeacherId(null);
+    }
+  };
+
+  const handleRemoveTeacherSignature = async (teacherId: string) => {
+    const targetTeacher = teachers.find((t) => t.id === teacherId);
+    try {
+      const nextTeachers = teachers.map((t) =>
+        t.id === teacherId ? { ...t, signatureUrl: undefined } : t
+      );
+      await persistUpdatedTeachers(nextTeachers);
+      showToast(`ลบลายเซ็นของ "${targetTeacher?.name || 'คุณครู'}" แล้ว`, 'info');
+    } catch (err: any) {
+      showToast(`ลบลายเซ็นไม่สำเร็จ: ${err?.message || 'เกิดข้อผิดพลาด'}`, 'error');
+    }
+  };
+
   const handleResetTeachersToDefault = () => {
     setConfirmModal({
       isOpen: true,
@@ -382,13 +473,18 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       description: `ต้องการคืนค่ารายชื่อคุณครูทางการทั้ง ${DEFAULT_TEACHERS.length} ท่านของโรงเรียนบ้านบางมะรวด พร้อมซิงค์ขึ้นระบบคลาวด์ใช่หรือไม่?`,
       confirmText: 'คืนค่ารายชื่อ',
       onConfirm: async () => {
-        setTeachers(DEFAULT_TEACHERS);
+        const sigById = new Map(teachers.filter((t) => t.signatureUrl).map((t) => [t.id, t.signatureUrl]));
+        const restored = DEFAULT_TEACHERS.map((t) => ({
+          ...t,
+          signatureUrl: sigById.get(t.id) || t.signatureUrl,
+        }));
+        setTeachers(restored);
         try {
-          await saveTeachersToFirestore(DEFAULT_TEACHERS, 'lukmarn.doloh@bangmaruad.ac.th');
+          await saveTeachersToFirestore(restored, 'lukmarn.doloh@bangmaruad.ac.th');
           fetch('/api/teachers', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ teachers: DEFAULT_TEACHERS }),
+            body: JSON.stringify({ teachers: restored }),
           }).catch(() => {});
           showToast(`คืนค่ารายชื่อคุณครูทางการ ${DEFAULT_TEACHERS.length} ท่าน เรียบร้อยและซิงค์ขึ้นระบบแล้ว`);
         } catch {
@@ -496,7 +592,12 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     setIsCreatingSheet(true);
     setSheetSuccessMessage(null);
     try {
-      const sheet = await createNewSpreadsheet(accessToken, `บันทึกการสอนคุณครู - ${config.schoolName}`);
+      const sheet = await createNewSpreadsheet(
+        accessToken,
+        `บันทึกการสอนคุณครู - ${config.schoolName}`,
+        config.sheetName || 'บันทึกการสอน',
+        classrooms.map((c) => c.name)
+      );
       const updatedConfig = {
         ...config,
         spreadsheetId: sheet.id,
@@ -656,7 +757,8 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
               await clearTeachingLogsInSheet(
                 accessToken,
                 config.spreadsheetId,
-                config.sheetName || 'บันทึกการสอน'
+                config.sheetName || 'บันทึกการสอน',
+                classrooms.map((c) => c.name)
               );
               sheetStatusText = ' และล้างข้อมูลใน Google Sheet เรียบร้อยแล้ว!';
             } catch (err: any) {
@@ -711,7 +813,8 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
               await clearTeachingLogsInSheet(
                 accessToken,
                 config.spreadsheetId,
-                config.sheetName || 'บันทึกการสอน'
+                config.sheetName || 'บันทึกการสอน',
+                classrooms.map((c) => c.name)
               );
               sheetStatusText = ' และใน Google Sheet เรียบร้อยแล้ว';
             } catch (err: any) {
@@ -1323,41 +1426,80 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
           {/* Teacher List */}
           <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-            <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <input
+              ref={teacherSigInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleTeacherSignatureFileChange}
+              className="hidden"
+            />
+            <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
-                <h3 className="text-xs font-bold text-slate-800">
-                  รายชื่อครูผู้สอนในระบบ ({teachers.length} ท่าน)
+                <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <PenTool className="w-3.5 h-3.5 text-blue-600" />
+                  <span>
+                    รายชื่อครูผู้สอนและลายเซ็นสำหรับพิมพ์รายงาน ({teachers.length} ท่าน)
+                  </span>
                 </h3>
                 <p className="text-[10px] text-slate-400">
-                  สำหรับเลือกผู้สอนแทนและลงชื่อเข้าใช้งาน
+                  อัปโหลดรูปลายเซ็น (แนะนำไฟล์ PNG พื้นหลังโปร่งใส) เพื่อให้ปรากฏอัตโนมัติในใบสรุปก่อนพิมพ์ของครูประจำชั้นแต่ละห้อง
                 </p>
               </div>
-              <input
-                type="text"
-                placeholder="ค้นหาชื่อครู..."
-                value={teacherSearch}
-                onChange={(e) => setTeacherSearch(e.target.value)}
-                className="text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 w-full sm:w-48"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center bg-slate-100 p-0.5 rounded-xl text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setTeacherFilterMode('all')}
+                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                      teacherFilterMode === 'all'
+                        ? 'bg-white text-slate-800 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    ทั้งหมด ({teachers.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeacherFilterMode('homeroom')}
+                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                      teacherFilterMode === 'homeroom'
+                        ? 'bg-white text-blue-700 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    เฉพาะครูประจำชั้น ({teachers.filter((t) => Boolean(t.homeroomClassroomId)).length})
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  placeholder="ค้นหาชื่อครู/ห้อง..."
+                  value={teacherSearch}
+                  onChange={(e) => setTeacherSearch(e.target.value)}
+                  className="text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 w-full sm:w-44"
+                />
+              </div>
             </div>
-            <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+            <div className="divide-y divide-slate-100 max-h-[480px] overflow-y-auto">
               {teachers
-                .filter((t) =>
-                  !teacherSearch.trim() ||
-                  t.name.toLowerCase().includes(teacherSearch.toLowerCase()) ||
-                  (t.homeroomClassName && t.homeroomClassName.includes(teacherSearch))
-                )
+                .filter((t) => {
+                  if (teacherFilterMode === 'homeroom' && !t.homeroomClassroomId) return false;
+                  if (!teacherSearch.trim()) return true;
+                  return (
+                    t.name.toLowerCase().includes(teacherSearch.toLowerCase()) ||
+                    (t.homeroomClassName && t.homeroomClassName.includes(teacherSearch))
+                  );
+                })
                 .map((t, idx) => (
                   <div
                     key={t.id}
-                    className="p-3 flex items-center justify-between text-xs hover:bg-slate-50 transition"
+                    className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs hover:bg-slate-50 transition"
                   >
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <span className="w-7 h-7 rounded-full bg-indigo-50 text-indigo-700 font-bold flex items-center justify-center text-xs flex-shrink-0">
                         {idx + 1}
                       </span>
-                      <div>
-                        <div className="flex items-center gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-bold text-slate-800">{t.name}</span>
                           {t.homeroomClassName && (
                             <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded-md text-[10px] font-bold">
@@ -1371,18 +1513,63 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                           )}
                         </div>
                         {t.email && (
-                          <span className="text-[10px] text-slate-400 block">{t.email}</span>
+                          <span className="text-[10px] text-slate-400 block truncate">{t.email}</span>
                         )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteTeacher(t.id)}
-                      className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
-                      title="ลบคุณครูท่านนี้"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+
+                    <div className="flex items-center gap-2 self-end sm:self-center flex-shrink-0">
+                      {t.signatureUrl ? (
+                        <div className="flex items-center gap-1.5 bg-white border border-emerald-200 rounded-xl p-1 pl-2">
+                          <img
+                            src={t.signatureUrl}
+                            alt={`ลายเซ็น ${t.name}`}
+                            className="h-7 w-20 object-contain"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUploadingSigTeacherId(t.id);
+                              teacherSigInputRef.current?.click();
+                            }}
+                            className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-[10px] font-bold transition cursor-pointer"
+                            title="เปลี่ยนรูปลายเซ็น"
+                          >
+                            เปลี่ยนรูป
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveTeacherSignature(t.id)}
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded-lg transition cursor-pointer"
+                            title="ลบลายเซ็น"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUploadingSigTeacherId(t.id);
+                            teacherSigInputRef.current?.click();
+                          }}
+                          className="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                          title="อัปโหลดไฟล์รูปลายเซ็น"
+                        >
+                          <Upload className="w-3 h-3" />
+                          <span>เพิ่มรูปลายเซ็น</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTeacher(t.id)}
+                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
+                        title="ลบคุณครูท่านนี้"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
             </div>
@@ -1489,20 +1676,71 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
             </h3>
           </div>
 
-          <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-2">
-            <p className="text-emerald-900 font-semibold">
-              ระบบเชื่อมต่อกับบัญชี Google และบันทึกข้อมูลการสอนลง Google Spreadsheet
-              โดยอัตโนมัติทุกครั้งที่คุณครูบันทึกคาบสอน
+          <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-2.5">
+            <p className="text-emerald-900 font-semibold leading-relaxed">
+              ระบบจัดเก็บข้อมูลลง Google Sheet แบบ <span className="underline">2 ชั้นอัตโนมัติ</span> ทั้งใน
+              <b> ชีตรวม ({config.sheetName || 'บันทึกการสอน'})</b> และ <b>แท็บแยกตามห้องเรียนทั้ง {classrooms.length} ห้อง ({classrooms[0]?.name || 'ป.1/1'} – {classrooms[classrooms.length - 1]?.name || 'ม.3/2'})</b> ทุกครั้งที่มีการบันทึก แก้ไข หรือลบคาบสอน
             </p>
-            <button
-              type="button"
-              onClick={handleCreateNewGoogleSheet}
-              disabled={isCreatingSheet}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl flex items-center gap-1.5 shadow-sm active:scale-95 transition cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{isCreatingSheet ? 'กำลังสร้างชีต...' : 'สร้าง Google Sheet ใหม่โดยอัตโนมัติ'}</span>
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={handleCreateNewGoogleSheet}
+                disabled={isCreatingSheet || isDistributingSheets}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl flex items-center gap-1.5 shadow-sm active:scale-95 transition cursor-pointer disabled:opacity-60"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{isCreatingSheet ? 'กำลังสร้างชีต (รวม + 18 ห้อง)...' : 'สร้าง Google Sheet ใหม่ (ชีตรวม + 18 ห้อง)'}</span>
+              </button>
+
+              {config.spreadsheetId && (
+                <button
+                  type="button"
+                  disabled={isCreatingSheet || isDistributingSheets}
+                  onClick={async () => {
+                    if (!accessToken) {
+                      showToast('กรุณาลงชื่อเข้าใช้ Google เพื่อจัดเรียงข้อมูลลงแท็บห้อง', 'error');
+                      await onGoogleSignIn();
+                      return;
+                    }
+                    setIsDistributingSheets(true);
+                    setSheetProgressMsg('กำลังเตรียมสร้างแท็บห้องเรียน...');
+                    try {
+                      const result = await distributeLogsAcrossClassroomSheets(
+                        accessToken,
+                        config.spreadsheetId,
+                        logs,
+                        config.sheetName || 'บันทึกการสอน',
+                        classrooms.map((c) => c.name),
+                        (msg) => setSheetProgressMsg(msg)
+                      );
+                      if (setLogs && logs.some((l) => !l.syncedToGoogleSheets)) {
+                        setLogs((prev) => prev.map((l) => ({ ...l, syncedToGoogleSheets: true })));
+                      }
+                      setSheetSuccessMessage(
+                        `สร้างแท็บครบ ${result.tabsTotal} แผ่น และกระจายข้อมูลสำเร็จ (เพิ่มใหม่ ${result.appendedCount} รายการ, อัปเดต ${result.updatedCount} รายการ)`
+                      );
+                      showToast('สร้างแท็บ 18 ห้องและกระจายข้อมูลลงแต่ละห้องเรียบร้อยแล้ว!');
+                    } catch (err: any) {
+                      showToast(`กระจายข้อมูลไม่สำเร็จ: ${err?.message || 'เกิดข้อผิดพลาด'}`, 'error');
+                    } finally {
+                      setIsDistributingSheets(false);
+                      setSheetProgressMsg(null);
+                    }
+                  }}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl flex items-center gap-1.5 shadow-sm active:scale-95 transition cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isDistributingSheets ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isDistributingSheets
+                      ? 'กำลังสร้างแท็บและกระจายข้อมูล...'
+                      : 'สร้างแท็บ 18 ห้อง & กระจายข้อมูลเดิมเข้าแต่ละห้อง'}
+                  </span>
+                </button>
+              )}
+            </div>
+            {sheetProgressMsg && (
+              <p className="text-blue-700 font-semibold text-xs pt-1">{sheetProgressMsg}</p>
+            )}
             {sheetSuccessMessage && (
               <p className="text-emerald-700 font-bold text-xs pt-1">{sheetSuccessMessage}</p>
             )}

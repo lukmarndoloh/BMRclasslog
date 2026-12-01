@@ -52,7 +52,8 @@
         "email": { "type": "string" },
         "homeroomClassroomId": { "type": "string" },
         "homeroomClassName": { "type": "string" },
-        "roleTitle": { "type": "string" }
+        "roleTitle": { "type": "string" },
+        "signatureUrl": { "type": "string" }
       },
       "required": ["id", "name"]
     },

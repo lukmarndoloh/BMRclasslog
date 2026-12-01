@@ -690,7 +690,13 @@ export default function App() {
     const ackedDeleteIds: string[] = [];
     for (const tomb of pendingDeletes) {
       try {
-        const removed = await deleteTeachingLogFromSheet(accessToken, config.spreadsheetId, tomb.id, sheetName);
+        const removed = await deleteTeachingLogFromSheet(
+          accessToken,
+          config.spreadsheetId,
+          tomb.id,
+          sheetName,
+          { classroomName: tomb.classroomName }
+        );
         if (removed) {
           deletedTombstonesRef.current.set(tomb.id, { ...tomb, sheetDeleted: true });
           ackedDeleteIds.push(tomb.id);
@@ -869,7 +875,15 @@ export default function App() {
         setTeachers((prev) => {
           if (!isAdminRef.current) return dedupedCloud;
           const cleanPrev = deduplicateTeachers(prev);
-          return cleanPrev.length > 0 ? cleanPrev : dedupedCloud;
+          if (cleanPrev.length === 0) return dedupedCloud;
+          const cloudMap = new Map(dedupedCloud.map((t) => [t.id, t]));
+          return cleanPrev.map((t) => {
+            const cloudT = cloudMap.get(t.id);
+            if (!t.signatureUrl && cloudT?.signatureUrl) {
+              return { ...t, signatureUrl: cloudT.signatureUrl };
+            }
+            return t;
+          });
         });
       }
     });
@@ -1154,6 +1168,7 @@ export default function App() {
     updatedLog: TeachingLog,
     options?: { skipSheetSync?: boolean }
   ): Promise<{ sheetSynced: boolean; sheetError?: string }> => {
+    const previousClassroomName = logs.find((l) => l.id === updatedLog.id)?.classroomName;
     const nowIso = new Date().toISOString();
     const stampedLog: TeachingLog = {
       ...stripTombstoneFields(updatedLog),
@@ -1194,7 +1209,8 @@ export default function App() {
           accessToken,
           config.spreadsheetId,
           stampedLog,
-          config.sheetName || 'บันทึกการสอน'
+          config.sheetName || 'บันทึกการสอน',
+          { previousClassroomName }
         );
         const syncedLog: TeachingLog = {
           ...stampedLog,
@@ -1227,8 +1243,14 @@ export default function App() {
   const handleDeleteLog = async (
     id: string
   ): Promise<{ sheetDeleted: boolean; queuedForAdmin: boolean }> => {
+    const targetClassroomName = logs.find((l) => l.id === id)?.classroomName;
     const nowIso = new Date().toISOString();
-    deletedTombstonesRef.current.set(id, { id, deletedAt: nowIso, sheetDeleted: false });
+    deletedTombstonesRef.current.set(id, {
+      id,
+      deletedAt: nowIso,
+      sheetDeleted: false,
+      classroomName: targetClassroomName,
+    });
     pendingLocalUpsertsRef.current.delete(id);
     persistTombstones();
     reconcileLogsState();
@@ -1251,10 +1273,16 @@ export default function App() {
           accessToken,
           config.spreadsheetId,
           id,
-          config.sheetName || 'บันทึกการสอน'
+          config.sheetName || 'บันทึกการสอน',
+          { classroomName: targetClassroomName }
         );
         if (deleted) {
-          deletedTombstonesRef.current.set(id, { id, deletedAt: nowIso, sheetDeleted: true });
+          deletedTombstonesRef.current.set(id, {
+            id,
+            deletedAt: nowIso,
+            sheetDeleted: true,
+            classroomName: targetClassroomName,
+          });
           persistTombstones();
           fetch('/api/deleted-logs/ack', {
             method: 'POST',

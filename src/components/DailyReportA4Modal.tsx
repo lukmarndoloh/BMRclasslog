@@ -224,6 +224,14 @@ export const DailyReportA4Modal: React.FC<DailyReportA4ModalProps> = ({
       const match = teachers.find((t) => t.homeroomClassroomId === effectiveClassroomId);
       if (match) return match;
       if (selectedClass?.homeroomTeacherName) {
+        const cleanTarget = selectedClass.homeroomTeacherName
+          .replace(/^(นางสาว|นาง|นาย|ว่าที่ร้อยตรี|ดร\.|ครู)/, '')
+          .trim();
+        const matchByName = teachers.find(
+          (t) =>
+            t.name.replace(/^(นางสาว|นาง|นาย|ว่าที่ร้อยตรี|ดร\.|ครู)/, '').trim() === cleanTarget
+        );
+        if (matchByName) return matchByName;
         return {
           id: `hr-${selectedClass.id}`,
           name: selectedClass.homeroomTeacherName,
@@ -1345,9 +1353,20 @@ export const DailyReportA4Modal: React.FC<DailyReportA4ModalProps> = ({
 
           {/* Official Signatures Row */}
           <div className="pdf-keep-together mt-6 pt-3 grid grid-cols-2 text-center text-xs text-slate-800 items-end">
-            {/* Preparer: ครูประจำชั้น จากข้อมูลครูที่แอดมินกำหนด */}
+            {/* Preparer: ครูประจำชั้น จากข้อมูลครูที่แอดมินกำหนด พร้อมรูปลายเซ็นถ้ามี */}
             <div className="space-y-1.5 flex flex-col items-center">
-              <p>ลงชื่อ..........................................................ผู้จัดทำรายงาน</p>
+              <div className="relative flex flex-col items-center">
+                <p>ลงชื่อ..........................................................ผู้จัดทำรายงาน</p>
+                {currentHomeroomTeacher?.signatureUrl && (
+                  <div className="-mt-9 -mb-3 h-14 w-36 flex items-center justify-center">
+                    <img
+                      src={currentHomeroomTeacher.signatureUrl}
+                      alt={`ลายเซ็น ${currentHomeroomTeacher.name}`}
+                      className="max-h-full max-w-full object-contain filter contrast-125"
+                    />
+                  </div>
+                )}
+              </div>
               <p className="font-semibold">({currentHomeroomTeacher?.name || config.developerName})</p>
               <p className="text-[11px] text-slate-600 font-medium">ตำแหน่ง {homeroomRoleTitle}</p>
             </div>

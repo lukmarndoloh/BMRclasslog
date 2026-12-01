@@ -20,6 +20,7 @@ export interface Teacher {
   homeroomClassroomId?: string; // รหัสห้องที่ประจำชั้น เช่น 'm1_1'
   homeroomClassName?: string; // ชื่อห้อง เช่น 'ม.1/1'
   roleTitle?: string; // เช่น ครูประจำชั้นมัธยมศึกษาปีที่ 1/1
+  signatureUrl?: string; // Data URL รูปลายเซ็นครู (PNG/JPG)
 }
 
 export interface Classroom {
@@ -64,6 +65,7 @@ export interface DeletedLogTombstone {
   id: string;
   deletedAt: string;
   sheetDeleted: boolean;
+  classroomName?: string;
 }
 
 export interface AppConfig {
