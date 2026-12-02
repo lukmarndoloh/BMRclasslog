@@ -33,14 +33,17 @@ import {
   updateLogSyncStatusInFirestore,
   subscribeTeachers,
   saveTeachersToFirestore,
-  cleanupBlockedTeachersInFirestore,
-  cleanupDuplicateStudentsInFirestore,
+  ensureBundledRostersMigrated,
+  testFirestoreConnection,
+  subscribeFirestoreQuotaStatus,
+  getFirestoreQuotaStatus,
+  FirestoreQuotaStatus,
 } from './services/firestoreSync';
 import { Navbar } from './components/Navbar';
 import { SecureTeacherLogin } from './components/SecureTeacherLogin';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
-import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2 } from 'lucide-react';
+import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2, AlertTriangle, ExternalLink } from 'lucide-react';
 
 const TeacherLogForm = lazyWithRetry(() =>
   import('./components/TeacherLogForm').then((m) => ({ default: m.TeacherLogForm }))
@@ -71,6 +74,7 @@ const STORAGE_KEYS = {
   DELETED_LOG_IDS: 'teacher_app_deleted_log_ids_v2',
   DELETED_TOMBSTONES: 'teacher_app_deleted_log_tombstones_v1',
   LOGS_CLEARED_AT: 'teacher_app_logs_cleared_at_v1',
+  PENDING_CLOUD_LOGS: 'teacher_app_pending_firestore_logs_v1',
 };
 
 function getIsoMs(iso?: string | null): number {
@@ -120,6 +124,9 @@ export default function App() {
 
   const isSyncingRef = useRef<boolean>(false);
   const [tombstoneVersion, setTombstoneVersion] = useState<number>(0);
+  const [firestoreQuotaStatus, setFirestoreQuotaStatus] = useState<FirestoreQuotaStatus>(() =>
+    getFirestoreQuotaStatus()
+  );
 
   const deletedTombstonesRef = useRef<Map<string, DeletedLogTombstone>>((() => {
     const map = new Map<string, DeletedLogTombstone>();
@@ -159,8 +166,29 @@ export default function App() {
   const hasCloudSnapshotRef = useRef<boolean>(false);
   const serverLogsRef = useRef<TeachingLog[]>([]);
   const hasServerDataRef = useRef<boolean>(false);
-  const pendingLocalUpsertsRef = useRef<Map<string, TeachingLog>>(new Map());
   const logsClearedAtRef = useRef<string>(localStorage.getItem(STORAGE_KEYS.LOGS_CLEARED_AT) || '');
+  const pendingLocalUpsertsRef = useRef<Map<string, TeachingLog>>((() => {
+    const map = new Map<string, TeachingLog>();
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.PENDING_CLOUD_LOGS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const clearedMs = getIsoMs(localStorage.getItem(STORAGE_KEYS.LOGS_CLEARED_AT) || '');
+          parsed.forEach((l: any) => {
+            if (!l || !l.id || l.isDeleted) return;
+            const rev = getLogRevisionTime(l);
+            if (clearedMs > 0 && rev <= clearedMs) return;
+            const tomb = deletedTombstonesRef.current.get(String(l.id));
+            if (tomb && getIsoMs(tomb.deletedAt) >= rev) return;
+            map.set(String(l.id), l as TeachingLog);
+          });
+        }
+      }
+    } catch {}
+    return map;
+  })());
+  const isFlushingPendingCloudRef = useRef<boolean>(false);
   const sheetAuthErrorCacheRef = useRef<Map<string, string>>(new Map());
   const lastServerEtagRef = useRef<string>('');
   const skipNextStudentPostRef = useRef<boolean>(true);
@@ -243,6 +271,13 @@ export default function App() {
         const hasHomerooms = deduped.some((t: any) => t.homeroomClassroomId === 'p1_1');
         if (Array.isArray(deduped) && deduped.length >= DEFAULT_TEACHERS.length && hasHomerooms) {
           return deduped;
+        }
+        if (Array.isArray(deduped) && deduped.length > 0 && hasHomerooms) {
+          const sigById = new Map(deduped.filter((t: Teacher) => t.signatureUrl).map((t: Teacher) => [t.id, t.signatureUrl]));
+          return DEFAULT_TEACHERS.map((t) => ({
+            ...t,
+            signatureUrl: sigById.get(t.id) || t.signatureUrl,
+          }));
         }
       } catch {}
     }
@@ -354,6 +389,15 @@ export default function App() {
     } catch {}
   };
 
+  const persistPendingUpserts = () => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.PENDING_CLOUD_LOGS,
+        JSON.stringify(Array.from(pendingLocalUpsertsRef.current.values()))
+      );
+    } catch {}
+  };
+
   const applyClearTimestamp = (clearedAtIso?: string) => {
     if (!clearedAtIso) return;
     const incomingMs = getIsoMs(clearedAtIso);
@@ -370,6 +414,7 @@ export default function App() {
         pendingLocalUpsertsRef.current.delete(id);
       }
     }
+    persistPendingUpserts();
     for (const [id, tomb] of deletedTombstonesRef.current.entries()) {
       if (getIsoMs(tomb.deletedAt) <= incomingMs) {
         deletedTombstonesRef.current.delete(id);
@@ -414,6 +459,7 @@ export default function App() {
       const pending = pendingLocalUpsertsRef.current.get(t.id);
       if (pending && tombMs >= getLogRevisionTime(pending)) {
         pendingLocalUpsertsRef.current.delete(t.id);
+        persistPendingUpserts();
       }
     });
 
@@ -469,19 +515,57 @@ export default function App() {
       }
       pendingLocalUpsertsRef.current.forEach(consider);
 
-      // Prune pendingLocalUpserts once remote already reflects >= revision
+      // Prune pendingLocalUpserts once Firestore cloud snapshot reflects >= revision
+      let pendingPruned = false;
       for (const [id, pending] of pendingLocalUpsertsRef.current.entries()) {
         const pendingRev = getLogRevisionTime(pending);
         const cloudMatch = cloudLogsRef.current.find((l) => l.id === id);
-        const serverMatch = serverLogsRef.current.find((l) => l.id === id);
-        const remoteMaxRev = Math.max(getLogRevisionTime(cloudMatch), getLogRevisionTime(serverMatch));
-        if (remoteMaxRev >= pendingRev && remoteMaxRev > 0) {
+        const cloudRev = getLogRevisionTime(cloudMatch);
+        if (cloudRev >= pendingRev && cloudRev > 0) {
           pendingLocalUpsertsRef.current.delete(id);
+          pendingPruned = true;
         }
+      }
+      if (pendingPruned) {
+        persistPendingUpserts();
       }
 
       return sortTeachingLogs(Array.from(candidateMap.values()));
     });
+  };
+
+  const flushPendingLogsToFirestore = async () => {
+    if (isFlushingPendingCloudRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (getFirestoreQuotaStatus().writeExhausted) return;
+    if (pendingLocalUpsertsRef.current.size === 0) return;
+
+    isFlushingPendingCloudRef.current = true;
+    try {
+      const entries = Array.from(pendingLocalUpsertsRef.current.values());
+      let changed = false;
+      for (const pendingLog of entries) {
+        if (getFirestoreQuotaStatus().writeExhausted) break;
+        const ok = await saveTeachingLogToFirestore(pendingLog).catch(() => false);
+        if (ok) {
+          fetch('/api/logs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(pendingLog),
+          }).catch(() => {});
+          if (hasCloudSnapshotRef.current) {
+            pendingLocalUpsertsRef.current.delete(pendingLog.id);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        persistPendingUpserts();
+        reconcileLogsState();
+      }
+    } finally {
+      isFlushingPendingCloudRef.current = false;
+    }
   };
 
   // Save changes to localStorage (skip synchronous JSON stringify on first hydration pass)
@@ -756,17 +840,18 @@ export default function App() {
     isSyncingRef.current = false;
   };
 
-  // Periodic Admin-only Firestore duplicate cleanup (throttled once every 24h so reloads stay instant)
+  // One-time Admin migration to bundled Firestore documents (students_bundle + teachers_bundle = 2 docs total)
   useEffect(() => {
     if (!isAdmin) return;
-    const CLEANUP_KEY = 'teacher_app_last_fs_cleanup_v1';
-    const lastCleanup = Number(localStorage.getItem(CLEANUP_KEY) || 0);
-    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-    if (!Number.isFinite(lastCleanup) || Date.now() - lastCleanup > ONE_DAY_MS) {
-      localStorage.setItem(CLEANUP_KEY, String(Date.now()));
-      cleanupBlockedTeachersInFirestore(teachersRef.current, ADMIN_EMAIL).catch(() => {});
-      cleanupDuplicateStudentsInFirestore(DEFAULT_STUDENTS, ADMIN_EMAIL).catch(() => {});
-    }
+    const BUNDLE_MIGRATED_KEY = 'teacher_app_bundled_rosters_migrated_v1';
+    if (localStorage.getItem(BUNDLE_MIGRATED_KEY) === 'true') return;
+    ensureBundledRostersMigrated(DEFAULT_STUDENTS, teachersRef.current, ADMIN_EMAIL)
+      .then(() => {
+        if (!getFirestoreQuotaStatus().exhausted) {
+          localStorage.setItem(BUNDLE_MIGRATED_KEY, 'true');
+        }
+      })
+      .catch(() => {});
   }, [isAdmin]);
 
   // Check for newly deployed app versions (/version.json) on mount and tab focus
@@ -807,6 +892,8 @@ export default function App() {
 
   // Real-time Cloud Synchronization via Google Cloud Firestore & Central API (mount once)
   useEffect(() => {
+    const unsubQuota = subscribeFirestoreQuotaStatus(setFirestoreQuotaStatus);
+    testFirestoreConnection();
     // 1. Real-time subscription to central school config & master lists in Firestore
     const unsubConfig = subscribeSchoolConfig((cloudConfig) => {
       if (cloudConfig) {
@@ -873,26 +960,42 @@ export default function App() {
         ingestIncomingTombstones(tombstones);
       }
       reconcileLogsState();
+      flushPendingLogsToFirestore();
     });
 
     // 4. Real-time subscription to teachers from admin roster in Firestore
     const unsubTeachers = subscribeTeachers((cloudTeachers) => {
       if (Array.isArray(cloudTeachers) && cloudTeachers.length > 0) {
-        const dedupedCloud = deduplicateTeachers(cloudTeachers);
+        let dedupedCloud = deduplicateTeachers(cloudTeachers);
         if (dedupedCloud.length === 0) return;
+        const missingDefault44 = DEFAULT_TEACHERS.find(
+          (dt) =>
+            dt.id === 't-44' &&
+            !dedupedCloud.some((ct) => ct.id === dt.id || (dt.email && ct.email?.toLowerCase().trim() === dt.email))
+        );
+        if (missingDefault44 && dedupedCloud.length >= DEFAULT_TEACHERS.length - 2) {
+          dedupedCloud = deduplicateTeachers([...dedupedCloud, missingDefault44]);
+        }
         skipNextTeacherPostRef.current = true;
         setTeachers((prev) => {
           if (!isAdminRef.current) return dedupedCloud;
           const cleanPrev = deduplicateTeachers(prev);
           if (cleanPrev.length === 0) return dedupedCloud;
           const cloudMap = new Map(dedupedCloud.map((t) => [t.id, t]));
-          return cleanPrev.map((t) => {
+          const mergedPrev = cleanPrev.map((t) => {
             const cloudT = cloudMap.get(t.id);
             if (!t.signatureUrl && cloudT?.signatureUrl) {
               return { ...t, signatureUrl: cloudT.signatureUrl };
             }
             return t;
           });
+          if (
+            missingDefault44 &&
+            !mergedPrev.some((t) => t.id === missingDefault44.id || t.email?.toLowerCase().trim() === missingDefault44.email)
+          ) {
+            return deduplicateTeachers([...mergedPrev, missingDefault44]);
+          }
+          return mergedPrev;
         });
       }
     });
@@ -978,6 +1081,7 @@ export default function App() {
     return () => {
       isMounted = false;
       clearInterval(interval);
+      unsubQuota();
       unsubConfig();
       unsubStudents();
       unsubLogs();
@@ -1129,6 +1233,7 @@ export default function App() {
       persistTombstones();
     }
     pendingLocalUpsertsRef.current.set(stampedLog.id, stampedLog);
+    persistPendingUpserts();
     reconcileLogsState();
 
     // 1. Save to Google Cloud Firestore (instantly seen by Admin and teachers across all devices)
@@ -1144,7 +1249,11 @@ export default function App() {
       body: JSON.stringify(stampedLog),
     }).catch((err) => console.warn('Failed to post log to server:', err));
 
-    await firestoreSavePromise;
+    const savedToFirestore = await firestoreSavePromise;
+    if (savedToFirestore && hasCloudSnapshotRef.current) {
+      pendingLocalUpsertsRef.current.delete(stampedLog.id);
+      persistPendingUpserts();
+    }
 
     // 3. Immediate automatic sync to central Google Sheet (upsert in-place prevents duplicates)
     if (!stampedLog.syncedToGoogleSheets && accessToken && config.spreadsheetId) {
@@ -1160,8 +1269,13 @@ export default function App() {
           syncedToGoogleSheets: true,
         };
         pendingLocalUpsertsRef.current.set(syncedLog.id, syncedLog);
+        persistPendingUpserts();
         reconcileLogsState();
         await updateLogSyncStatusInFirestore(syncedLog.id, true);
+        if (savedToFirestore && hasCloudSnapshotRef.current) {
+          pendingLocalUpsertsRef.current.delete(syncedLog.id);
+          persistPendingUpserts();
+        }
         fetch(`/api/logs/${syncedLog.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -1196,6 +1310,7 @@ export default function App() {
       persistTombstones();
     }
     pendingLocalUpsertsRef.current.set(stampedLog.id, stampedLog);
+    persistPendingUpserts();
     reconcileLogsState();
 
     // 1. Update in Firestore (Admin Dashboard updates immediately via onSnapshot)
@@ -1211,7 +1326,11 @@ export default function App() {
       body: JSON.stringify(stampedLog),
     }).catch((err) => console.warn('Failed to update log on server:', err));
 
-    await firestoreSavePromise;
+    const updatedInFirestore = await firestoreSavePromise;
+    if (updatedInFirestore && hasCloudSnapshotRef.current) {
+      pendingLocalUpsertsRef.current.delete(stampedLog.id);
+      persistPendingUpserts();
+    }
 
     if (options?.skipSheetSync) {
       return { sheetSynced: Boolean(stampedLog.syncedToGoogleSheets) };
@@ -1232,8 +1351,13 @@ export default function App() {
           syncedToGoogleSheets: true,
         };
         pendingLocalUpsertsRef.current.set(syncedLog.id, syncedLog);
+        persistPendingUpserts();
         reconcileLogsState();
         await updateLogSyncStatusInFirestore(syncedLog.id, true);
+        if (updatedInFirestore && hasCloudSnapshotRef.current) {
+          pendingLocalUpsertsRef.current.delete(syncedLog.id);
+          persistPendingUpserts();
+        }
         fetch(`/api/logs/${syncedLog.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -1267,6 +1391,7 @@ export default function App() {
       classroomName: targetClassroomName,
     });
     pendingLocalUpsertsRef.current.delete(id);
+    persistPendingUpserts();
     persistTombstones();
     reconcileLogsState();
 
@@ -1426,6 +1551,36 @@ export default function App() {
         </div>
       </div>
 
+      {/* FIRESTORE QUOTA EXCEEDED WARNING BANNER (Admin only) */}
+      {isAdmin && firestoreQuotaStatus.exhausted && (
+        <div className="bg-amber-50 border-b border-amber-300 text-amber-950 text-xs px-3 py-2.5">
+          <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+              <div className="leading-snug">
+                <span className="font-bold">
+                  ฐานข้อมูล Firestore ถึงขีดจำกัดการอ่านฟรีรายวัน (Quota exceeded) ชั่วคราว
+                </span>
+                <span className="block text-[11px] text-amber-800">
+                  โควตาฟรีจะรีเซ็ตในวันถัดไป • ขณะนี้หน้าแดชบอร์ดจึงยังไม่แสดงรายการล่าสุดจากคลาวด์ชั่วคราว (ข้อมูลที่บันทึกไว้ไม่สูญหาย และสามารถดูใน Google Sheet ได้)
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-shrink-0">
+              <a
+                href="https://console.firebase.google.com/project/gen-lang-client-0148979283/firestore/databases/ai-studio-7b62faff-8f44-41f1-9153-34b26fd75ff5/data?openUpgradeDialog=true"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[11px] transition"
+              >
+                <span>จัดการโควตา Firebase</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* NEW SYSTEM UPGRADE BANNER */}
       {hasNewVersion && (
         <div className="bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-xs px-3 py-2 border-b border-emerald-700">
@@ -1514,6 +1669,7 @@ export default function App() {
               onUpdateLog={handleUpdateLog}
               onDeleteLog={handleDeleteLog}
               onRefreshLogs={handleRefreshLogs}
+              firestoreQuotaExhausted={firestoreQuotaStatus.exhausted}
             />
           )}
 

@@ -1,45 +1,181 @@
 import {
   collection,
   doc,
+  getDoc,
+  getDocFromServer,
   setDoc,
   deleteDoc,
-  updateDoc,
   onSnapshot,
   writeBatch,
   getDocs,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, auth } from './firebase';
 import { Student, TeachingLog, AppConfig, Teacher, DeletedLogTombstone } from '../types';
 import { isBlockedPersonName, deduplicateTeachers, deduplicateStudents } from '../data/initialData';
 
 export const CONFIG_DOC_ID = 'main';
+export const STUDENTS_BUNDLE_DOC_ID = 'students_bundle';
+export const TEACHERS_BUNDLE_DOC_ID = 'teachers_bundle';
 
-// In-memory circuit breaker for Firestore quota exhaustion
-let isFirestoreQuotaExhausted = false;
-
-export function isQuotaExhausted(): boolean {
-  return isFirestoreQuotaExhausted;
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
 }
 
-function checkAndMarkQuotaError(err: any, context: string): boolean {
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export interface FirestoreQuotaStatus {
+  exhausted: boolean;
+  readExhausted?: boolean;
+  writeExhausted?: boolean;
+  context?: string;
+  message?: string;
+  detectedAt?: string;
+}
+
+// In-memory circuit breaker for Firestore quota exhaustion + UI subscribers
+let quotaStatus: FirestoreQuotaStatus = {
+  exhausted: false,
+  readExhausted: false,
+  writeExhausted: false,
+};
+const quotaListeners = new Set<(status: FirestoreQuotaStatus) => void>();
+
+export function isQuotaExhausted(): boolean {
+  return quotaStatus.exhausted;
+}
+
+export function getFirestoreQuotaStatus(): FirestoreQuotaStatus {
+  return quotaStatus;
+}
+
+export function subscribeFirestoreQuotaStatus(
+  listener: (status: FirestoreQuotaStatus) => void
+): () => void {
+  quotaListeners.add(listener);
+  listener(quotaStatus);
+  return () => {
+    quotaListeners.delete(listener);
+  };
+}
+
+function notifyQuotaListeners() {
+  quotaListeners.forEach((listener) => {
+    try {
+      listener(quotaStatus);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+function logFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.warn('Firestore Error:', JSON.stringify(errInfo));
+}
+
+function checkAndMarkQuotaError(
+  err: any,
+  context: string,
+  operationType: OperationType = OperationType.GET,
+  path: string | null = null
+): boolean {
   if (!err) return false;
+  const msg = String(err?.message || err || '');
   const isQuota =
-    err.code === 'resource-exhausted' ||
-    (typeof err.message === 'string' &&
-      (err.message.includes('Quota limit exceeded') ||
-        err.message.includes('resource-exhausted') ||
-        err.message.includes('Free daily write units')));
+    err?.code === 'resource-exhausted' ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Free daily read units') ||
+    msg.includes('Free daily write units');
 
   if (isQuota) {
-    if (!isFirestoreQuotaExhausted) {
-      isFirestoreQuotaExhausted = true;
+    const alreadyExhausted = quotaStatus.exhausted;
+    const isWriteOp =
+      operationType === OperationType.WRITE ||
+      operationType === OperationType.CREATE ||
+      operationType === OperationType.UPDATE ||
+      operationType === OperationType.DELETE;
+    const isExplicitWriteQuota = msg.includes('Free daily write units');
+    const isExplicitReadQuota = msg.includes('Free daily read units');
+    const nextReadExhausted =
+      Boolean(quotaStatus.readExhausted) || isExplicitReadQuota || (!isExplicitWriteQuota && !isWriteOp);
+    const nextWriteExhausted =
+      Boolean(quotaStatus.writeExhausted) || isExplicitWriteQuota || (!isExplicitReadQuota && isWriteOp);
+
+    quotaStatus = {
+      exhausted: nextReadExhausted || nextWriteExhausted,
+      readExhausted: nextReadExhausted,
+      writeExhausted: nextWriteExhausted,
+      context,
+      message: msg,
+      detectedAt: quotaStatus.detectedAt || new Date().toISOString(),
+    };
+    if (!alreadyExhausted) {
       console.warn(
-        `[Firestore] Quota limit reached during ${context}. Gracefully switching to server-side database and local sync.`
+        `[Firestore] Quota limit reached during ${context}. Switching gracefully to local/server fallback.`
       );
     }
+    notifyQuotaListeners();
     return true;
   }
+
+  if (path) {
+    logFirestoreError(err, operationType, path);
+  }
   return false;
+}
+
+/**
+ * Startup Firestore connectivity validation (catches offline config or immediate quota exhaustion).
+ */
+export async function testFirestoreConnection(): Promise<void> {
+  try {
+    await getDocFromServer(doc(db, 'school_config', CONFIG_DOC_ID));
+  } catch (error: any) {
+    if (!checkAndMarkQuotaError(error, 'testFirestoreConnection', OperationType.GET, `school_config/${CONFIG_DOC_ID}`)) {
+      if (error instanceof Error && error.message.includes('the client is offline')) {
+        console.error('Please check your Firebase configuration (client is offline).');
+      }
+    }
+  }
 }
 
 /**
@@ -56,13 +192,11 @@ export function subscribeSchoolConfig(callback: (config: Partial<AppConfig>) => 
         }
       },
       (error) => {
-        if (!checkAndMarkQuotaError(error, 'subscribeSchoolConfig')) {
-          console.warn('Firestore school_config subscription warning:', error);
-        }
+        checkAndMarkQuotaError(error, 'subscribeSchoolConfig', OperationType.GET, `school_config/${CONFIG_DOC_ID}`);
       }
     );
   } catch (err) {
-    checkAndMarkQuotaError(err, 'subscribeSchoolConfig');
+    checkAndMarkQuotaError(err, 'subscribeSchoolConfig', OperationType.GET, `school_config/${CONFIG_DOC_ID}`);
     return () => {};
   }
 }
@@ -71,7 +205,7 @@ export function subscribeSchoolConfig(callback: (config: Partial<AppConfig>) => 
  * Save central school configuration to Firestore.
  */
 export async function saveSchoolConfigToFirestore(config: Partial<AppConfig>): Promise<void> {
-  if (isFirestoreQuotaExhausted) return;
+  if (quotaStatus.writeExhausted) return;
   try {
     const configDocRef = doc(db, 'school_config', CONFIG_DOC_ID);
     await setDoc(
@@ -83,250 +217,12 @@ export async function saveSchoolConfigToFirestore(config: Partial<AppConfig>): P
       { merge: true }
     );
   } catch (err) {
-    checkAndMarkQuotaError(err, 'saveSchoolConfigToFirestore');
+    checkAndMarkQuotaError(err, 'saveSchoolConfigToFirestore', OperationType.WRITE, `school_config/${CONFIG_DOC_ID}`);
   }
 }
 
-/**
- * Subscribe to the central student roster in Firestore.
- * When admin updates the roster, all teachers receive it in real-time.
- */
-export function subscribeStudents(callback: (students: Student[]) => void): () => void {
-  try {
-    const studentsColRef = collection(db, 'students');
-    return onSnapshot(
-      studentsColRef,
-      (snapshot) => {
-        if (!snapshot.empty) {
-          const list: Student[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data();
-            const name = data.name || '';
-            if (isBlockedPersonName(name)) return;
-            list.push({
-              id: docSnap.id,
-              code: data.code || '',
-              name,
-              classroomId: data.classroomId || '',
-            });
-          });
-          callback(deduplicateStudents(list));
-        }
-      },
-      (error) => {
-        if (!checkAndMarkQuotaError(error, 'subscribeStudents')) {
-          console.warn('Firestore students subscription warning:', error);
-        }
-      }
-    );
-  } catch (err) {
-    checkAndMarkQuotaError(err, 'subscribeStudents');
-    return () => {};
-  }
-}
-
-/**
- * Batch upload/save students to Firestore (handles batches of up to 450 per chunk)
- * and removes stale/blocked/duplicate student documents no longer in the active roster.
- */
-export async function saveStudentsToFirestore(
-  students: Student[],
-  adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
-): Promise<number> {
-  if (!students || students.length === 0 || isFirestoreQuotaExhausted) return 0;
-
-  const cleanStudents = deduplicateStudents(students);
-  if (cleanStudents.length === 0) return 0;
-
-  try {
-    const validIds = new Set(cleanStudents.map((s) => s.id));
-    const existingSnap = await getDocs(collection(db, 'students'));
-    const staleRefs = existingSnap.docs
-      .filter((d) => !validIds.has(d.id) || isBlockedPersonName(d.data()?.name))
-      .map((d) => d.ref);
-
-    const BATCH_SIZE = 450;
-    for (let i = 0; i < staleRefs.length; i += BATCH_SIZE) {
-      const batch = writeBatch(db);
-      staleRefs.slice(i, i + BATCH_SIZE).forEach((ref) => batch.delete(ref));
-      await batch.commit();
-    }
-
-    for (let i = 0; i < cleanStudents.length; i += BATCH_SIZE) {
-      const chunk = cleanStudents.slice(i, i + BATCH_SIZE);
-      const batch = writeBatch(db);
-
-      for (const student of chunk) {
-        const studentDocRef = doc(db, 'students', student.id);
-        batch.set(
-          studentDocRef,
-          {
-            id: student.id,
-            code: student.code || '',
-            name: student.name || '',
-            classroomId: student.classroomId || '',
-            updatedAt: new Date().toISOString(),
-            updatedBy: adminEmail,
-          },
-          { merge: true }
-        );
-      }
-
-      await batch.commit();
-    }
-
-    // Update metadata doc
-    await setDoc(
-      doc(db, 'school_config', 'students_metadata'),
-      {
-        totalCount: cleanStudents.length,
-        updatedAt: new Date().toISOString(),
-        updatedBy: adminEmail,
-      },
-      { merge: true }
-    );
-
-    return cleanStudents.length;
-  } catch (err) {
-    checkAndMarkQuotaError(err, 'saveStudentsToFirestore');
-    return 0;
-  }
-}
-
-/**
- * Subscribe to the central teacher roster in Firestore.
- */
-export function subscribeTeachers(callback: (teachers: Teacher[]) => void): () => void {
-  try {
-    const teachersColRef = collection(db, 'teachers');
-    return onSnapshot(
-      teachersColRef,
-      (snapshot) => {
-        if (!snapshot.empty) {
-          const list: Teacher[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data();
-            const name = data.name || '';
-            if (isBlockedPersonName(name)) return;
-            list.push({
-              id: docSnap.id,
-              name,
-              email: data.email || undefined,
-              homeroomClassroomId: data.homeroomClassroomId || undefined,
-              homeroomClassName: data.homeroomClassName || undefined,
-              roleTitle: data.roleTitle || undefined,
-              signatureUrl: data.signatureUrl || undefined,
-            });
-          });
-          callback(deduplicateTeachers(list));
-        }
-      },
-      (error) => {
-        if (!checkAndMarkQuotaError(error, 'subscribeTeachers')) {
-          console.warn('Firestore teachers subscription warning:', error);
-        }
-      }
-    );
-  } catch (err) {
-    checkAndMarkQuotaError(err, 'subscribeTeachers');
-    return () => {};
-  }
-}
-
-/**
- * Save teachers to Firestore in batch and delete any blocked or removed teacher documents.
- */
-export async function saveTeachersToFirestore(
-  teachers: Teacher[],
-  adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
-): Promise<number> {
-  if (!teachers || teachers.length === 0 || isFirestoreQuotaExhausted) return 0;
-
-  const cleanTeachers = deduplicateTeachers(teachers);
-  if (cleanTeachers.length === 0) return 0;
-
-  try {
-    const validIds = new Set(cleanTeachers.map((t) => t.id));
-    const existingSnap = await getDocs(collection(db, 'teachers'));
-    const staleRefs = existingSnap.docs
-      .filter((d) => !validIds.has(d.id) || isBlockedPersonName(d.data()?.name))
-      .map((d) => d.ref);
-
-    const BATCH_SIZE = 450;
-    for (let i = 0; i < staleRefs.length; i += BATCH_SIZE) {
-      const batch = writeBatch(db);
-      staleRefs.slice(i, i + BATCH_SIZE).forEach((ref) => batch.delete(ref));
-      await batch.commit();
-    }
-
-    for (let i = 0; i < cleanTeachers.length; i += BATCH_SIZE) {
-      const chunk = cleanTeachers.slice(i, i + BATCH_SIZE);
-      const batch = writeBatch(db);
-      for (const t of chunk) {
-        const teacherDocRef = doc(db, 'teachers', t.id);
-        batch.set(
-          teacherDocRef,
-          {
-            id: t.id,
-            name: t.name,
-            email: t.email || '',
-            homeroomClassroomId: t.homeroomClassroomId || '',
-            homeroomClassName: t.homeroomClassName || '',
-            roleTitle: t.roleTitle || '',
-            signatureUrl: t.signatureUrl || '',
-            updatedAt: new Date().toISOString(),
-            updatedBy: adminEmail,
-          },
-          { merge: true }
-        );
-      }
-      await batch.commit();
-    }
-    return cleanTeachers.length;
-  } catch (err) {
-    checkAndMarkQuotaError(err, 'saveTeachersToFirestore');
-    return 0;
-  }
-}
-
-/**
- * One-time admin cleanup to purge blocked names & duplicate legacy teacher docs in Firestore.
- */
-export async function cleanupBlockedTeachersInFirestore(
-  validTeachers: Teacher[],
-  adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
-): Promise<number> {
-  if (isFirestoreQuotaExhausted) return 0;
-  try {
-    const cleanValid = deduplicateTeachers(validTeachers);
-    const validIds = new Set(cleanValid.map((t) => t.id));
-    const snapshot = await getDocs(collection(db, 'teachers'));
-    const toDelete = snapshot.docs.filter(
-      (d) => isBlockedPersonName(d.data()?.name) || !validIds.has(d.id)
-    );
-    if (toDelete.length === 0) return 0;
-
-    const BATCH_SIZE = 450;
-    for (let i = 0; i < toDelete.length; i += BATCH_SIZE) {
-      const batch = writeBatch(db);
-      toDelete.slice(i, i + BATCH_SIZE).forEach((d) => batch.delete(d.ref));
-      await batch.commit();
-    }
-
-    // Ensure all clean valid teachers exist cleanly
-    await saveTeachersToFirestore(cleanValid, adminEmail);
-    return toDelete.length;
-  } catch (err) {
-    checkAndMarkQuotaError(err, 'cleanupBlockedTeachersInFirestore');
-    return 0;
-  }
-}
-
-/**
- * Fetch all students once from Firestore.
- */
-export async function fetchStudentsFromFirestore(): Promise<Student[]> {
-  if (isFirestoreQuotaExhausted) return [];
+async function fetchLegacyStudentsCollectionOnce(): Promise<Student[]> {
+  if (quotaStatus.exhausted) return [];
   try {
     const snapshot = await getDocs(collection(db, 'students'));
     const list: Student[] = [];
@@ -343,53 +239,276 @@ export async function fetchStudentsFromFirestore(): Promise<Student[]> {
     });
     return deduplicateStudents(list);
   } catch (err) {
-    checkAndMarkQuotaError(err, 'fetchStudentsFromFirestore');
+    checkAndMarkQuotaError(err, 'fetchLegacyStudentsCollectionOnce', OperationType.LIST, 'students');
+    return [];
+  }
+}
+
+async function fetchLegacyTeachersCollectionOnce(): Promise<Teacher[]> {
+  if (quotaStatus.exhausted) return [];
+  try {
+    const snapshot = await getDocs(collection(db, 'teachers'));
+    const list: Teacher[] = [];
+    snapshot.forEach((docSnap) => {
+      const data = docSnap.data();
+      const name = data.name || '';
+      if (isBlockedPersonName(name)) return;
+      list.push({
+        id: docSnap.id,
+        name,
+        email: data.email || undefined,
+        homeroomClassroomId: data.homeroomClassroomId || undefined,
+        homeroomClassName: data.homeroomClassName || undefined,
+        roleTitle: data.roleTitle || undefined,
+        signatureUrl: data.signatureUrl || undefined,
+      });
+    });
+    return deduplicateTeachers(list);
+  } catch (err) {
+    checkAndMarkQuotaError(err, 'fetchLegacyTeachersCollectionOnce', OperationType.LIST, 'teachers');
     return [];
   }
 }
 
 /**
- * One-time admin cleanup to purge duplicate, malformed, blocked, and legacy polluted student docs in Firestore.
+ * Subscribe to the central student roster in ONE bundled Firestore document (1 read per visit instead of 587!).
+ * Falls back once to legacy /students collection only if the bundle doc hasn't been created yet.
+ */
+export function subscribeStudents(callback: (students: Student[]) => void): () => void {
+  let didFallbackLegacy = false;
+  try {
+    const bundleRef = doc(db, 'school_config', STUDENTS_BUNDLE_DOC_ID);
+    return onSnapshot(
+      bundleRef,
+      async (snapshot) => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          if (Array.isArray(data?.students)) {
+            callback(deduplicateStudents(data.students));
+            return;
+          }
+        }
+        if (!didFallbackLegacy && !quotaStatus.exhausted) {
+          didFallbackLegacy = true;
+          const legacy = await fetchLegacyStudentsCollectionOnce();
+          if (legacy.length > 0) {
+            callback(legacy);
+          }
+        }
+      },
+      (error) => {
+        checkAndMarkQuotaError(error, 'subscribeStudents', OperationType.GET, `school_config/${STUDENTS_BUNDLE_DOC_ID}`);
+      }
+    );
+  } catch (err) {
+    checkAndMarkQuotaError(err, 'subscribeStudents', OperationType.GET, `school_config/${STUDENTS_BUNDLE_DOC_ID}`);
+    return () => {};
+  }
+}
+
+/**
+ * Save entire student roster into ONE bundled Firestore document (1 write instead of 587 writes + 587 reads).
+ */
+export async function saveStudentsToFirestore(
+  students: Student[],
+  adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
+): Promise<number> {
+  if (!students || quotaStatus.writeExhausted) return 0;
+
+  const cleanStudents = deduplicateStudents(students).map((s) => ({
+    id: s.id,
+    code: s.code || '',
+    name: s.name || '',
+    classroomId: s.classroomId || '',
+  }));
+
+  try {
+    const bundleRef = doc(db, 'school_config', STUDENTS_BUNDLE_DOC_ID);
+    await setDoc(bundleRef, {
+      students: cleanStudents,
+      totalCount: cleanStudents.length,
+      updatedAt: new Date().toISOString(),
+      updatedBy: adminEmail,
+    });
+    return cleanStudents.length;
+  } catch (err) {
+    checkAndMarkQuotaError(err, 'saveStudentsToFirestore', OperationType.WRITE, `school_config/${STUDENTS_BUNDLE_DOC_ID}`);
+    return 0;
+  }
+}
+
+/**
+ * Subscribe to the central teacher roster in ONE bundled Firestore document (1 read per visit instead of 44!).
+ * Falls back once to legacy /teachers collection only if the bundle doc hasn't been created yet.
+ */
+export function subscribeTeachers(callback: (teachers: Teacher[]) => void): () => void {
+  let didFallbackLegacy = false;
+  try {
+    const bundleRef = doc(db, 'school_config', TEACHERS_BUNDLE_DOC_ID);
+    return onSnapshot(
+      bundleRef,
+      async (snapshot) => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          if (Array.isArray(data?.teachers)) {
+            callback(deduplicateTeachers(data.teachers));
+            return;
+          }
+        }
+        if (!didFallbackLegacy && !quotaStatus.exhausted) {
+          didFallbackLegacy = true;
+          const legacy = await fetchLegacyTeachersCollectionOnce();
+          if (legacy.length > 0) {
+            callback(legacy);
+          }
+        }
+      },
+      (error) => {
+        checkAndMarkQuotaError(error, 'subscribeTeachers', OperationType.GET, `school_config/${TEACHERS_BUNDLE_DOC_ID}`);
+      }
+    );
+  } catch (err) {
+    checkAndMarkQuotaError(err, 'subscribeTeachers', OperationType.GET, `school_config/${TEACHERS_BUNDLE_DOC_ID}`);
+    return () => {};
+  }
+}
+
+/**
+ * Save entire teacher roster into ONE bundled Firestore document (1 write instead of 44 writes + 44 reads).
+ */
+export async function saveTeachersToFirestore(
+  teachers: Teacher[],
+  adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
+): Promise<number> {
+  if (!teachers || teachers.length === 0 || quotaStatus.writeExhausted) return 0;
+
+  const cleanTeachers = deduplicateTeachers(teachers).map((t) => {
+    const entry: Record<string, string> = {
+      id: t.id,
+      name: t.name,
+    };
+    if (t.email) entry.email = t.email;
+    if (t.homeroomClassroomId) entry.homeroomClassroomId = t.homeroomClassroomId;
+    if (t.homeroomClassName) entry.homeroomClassName = t.homeroomClassName;
+    if (t.roleTitle) entry.roleTitle = t.roleTitle;
+    if (t.signatureUrl) entry.signatureUrl = t.signatureUrl;
+    return entry;
+  });
+
+  try {
+    const bundleRef = doc(db, 'school_config', TEACHERS_BUNDLE_DOC_ID);
+    await setDoc(bundleRef, {
+      teachers: cleanTeachers,
+      totalCount: cleanTeachers.length,
+      updatedAt: new Date().toISOString(),
+      updatedBy: adminEmail,
+    });
+    return cleanTeachers.length;
+  } catch (err) {
+    checkAndMarkQuotaError(err, 'saveTeachersToFirestore', OperationType.WRITE, `school_config/${TEACHERS_BUNDLE_DOC_ID}`);
+    return 0;
+  }
+}
+
+/**
+ * One-time admin migration: ensures students_bundle and teachers_bundle exist in Firestore (1 doc each)
+ * so subsequent loads across all teachers cost only 2 document reads instead of 630+.
+ */
+export async function ensureBundledRostersMigrated(
+  fallbackStudents: Student[],
+  fallbackTeachers: Teacher[],
+  adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
+): Promise<void> {
+  if (quotaStatus.exhausted) return;
+  try {
+    const [studentsSnap, teachersSnap] = await Promise.all([
+      getDoc(doc(db, 'school_config', STUDENTS_BUNDLE_DOC_ID)),
+      getDoc(doc(db, 'school_config', TEACHERS_BUNDLE_DOC_ID)),
+    ]);
+
+    if (!studentsSnap.exists() && !quotaStatus.exhausted) {
+      const legacyStudents = await fetchLegacyStudentsCollectionOnce();
+      const targetStudents =
+        legacyStudents.length >= fallbackStudents.length
+          ? legacyStudents
+          : deduplicateStudents(fallbackStudents);
+      if (targetStudents.length > 0) {
+        await saveStudentsToFirestore(targetStudents, adminEmail);
+      }
+    }
+
+    if (!teachersSnap.exists() && !quotaStatus.exhausted) {
+      const legacyTeachers = await fetchLegacyTeachersCollectionOnce();
+      const sigById = new Map(
+        legacyTeachers.filter((t) => t.signatureUrl).map((t) => [t.id, t.signatureUrl])
+      );
+      const baseTeachers =
+        legacyTeachers.length >= fallbackTeachers.length ? legacyTeachers : fallbackTeachers;
+      const mergedTeachers = deduplicateTeachers(
+        baseTeachers.map((t) => ({
+          ...t,
+          signatureUrl: t.signatureUrl || sigById.get(t.id),
+        }))
+      );
+      if (mergedTeachers.length > 0) {
+        await saveTeachersToFirestore(mergedTeachers, adminEmail);
+      }
+    }
+  } catch (err) {
+    checkAndMarkQuotaError(err, 'ensureBundledRostersMigrated', OperationType.WRITE, 'school_config');
+  }
+}
+
+/**
+ * Legacy helper kept for backward compatibility; now saves directly into teachers_bundle (1 write).
+ */
+export async function cleanupBlockedTeachersInFirestore(
+  validTeachers: Teacher[],
+  adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
+): Promise<number> {
+  return saveTeachersToFirestore(validTeachers, adminEmail);
+}
+
+/**
+ * Fetch all students once from Firestore (reads ONLY the 1 bundled document).
+ */
+export async function fetchStudentsFromFirestore(): Promise<Student[]> {
+  if (quotaStatus.exhausted) return [];
+  try {
+    const bundleSnap = await getDoc(doc(db, 'school_config', STUDENTS_BUNDLE_DOC_ID));
+    if (bundleSnap.exists()) {
+      const data = bundleSnap.data();
+      if (Array.isArray(data?.students)) {
+        return deduplicateStudents(data.students);
+      }
+    }
+    return await fetchLegacyStudentsCollectionOnce();
+  } catch (err) {
+    checkAndMarkQuotaError(err, 'fetchStudentsFromFirestore', OperationType.GET, `school_config/${STUDENTS_BUNDLE_DOC_ID}`);
+    return [];
+  }
+}
+
+/**
+ * Legacy helper kept for backward compatibility; now migrates/writes into students_bundle (1 write).
  */
 export async function cleanupDuplicateStudentsInFirestore(
   fallbackStudents: Student[],
   adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
 ): Promise<number> {
-  if (isFirestoreQuotaExhausted) return 0;
+  if (quotaStatus.exhausted) return 0;
   try {
-    const snapshot = await getDocs(collection(db, 'students'));
-    if (snapshot.empty) return 0;
-
-    const rawList: Student[] = snapshot.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        code: data.code || '',
-        name: data.name || '',
-        classroomId: data.classroomId || '',
-      };
-    });
-
-    const deduped = deduplicateStudents(rawList);
-    const validIds = new Set(deduped.map((s) => s.id));
-    const staleRefs = snapshot.docs.filter((d) => !validIds.has(d.id)).map((d) => d.ref);
-
-    if (staleRefs.length === 0 && deduped.length >= fallbackStudents.length) {
-      return 0;
+    const bundleSnap = await getDoc(doc(db, 'school_config', STUDENTS_BUNDLE_DOC_ID));
+    if (bundleSnap.exists()) {
+      const existing = Array.isArray(bundleSnap.data()?.students) ? bundleSnap.data().students : [];
+      if (existing.length >= fallbackStudents.length) {
+        return 0;
+      }
     }
-
-    const BATCH_SIZE = 450;
-    for (let i = 0; i < staleRefs.length; i += BATCH_SIZE) {
-      const batch = writeBatch(db);
-      staleRefs.slice(i, i + BATCH_SIZE).forEach((ref) => batch.delete(ref));
-      await batch.commit();
-    }
-
-    const finalRoster = deduped.length >= fallbackStudents.length ? deduped : deduplicateStudents(fallbackStudents);
-    await saveStudentsToFirestore(finalRoster, adminEmail);
-    return staleRefs.length;
+    await saveStudentsToFirestore(fallbackStudents, adminEmail);
+    return fallbackStudents.length;
   } catch (err) {
-    checkAndMarkQuotaError(err, 'cleanupDuplicateStudentsInFirestore');
+    checkAndMarkQuotaError(err, 'cleanupDuplicateStudentsInFirestore', OperationType.WRITE, `school_config/${STUDENTS_BUNDLE_DOC_ID}`);
     return 0;
   }
 }
@@ -439,13 +558,11 @@ export function subscribeTeachingLogs(
         callback(list, tombstones);
       },
       (error) => {
-        if (!checkAndMarkQuotaError(error, 'subscribeTeachingLogs')) {
-          console.warn('Firestore teachingLogs subscription warning:', error);
-        }
+        checkAndMarkQuotaError(error, 'subscribeTeachingLogs', OperationType.LIST, 'teachingLogs');
       }
     );
   } catch (err) {
-    checkAndMarkQuotaError(err, 'subscribeTeachingLogs');
+    checkAndMarkQuotaError(err, 'subscribeTeachingLogs', OperationType.LIST, 'teachingLogs');
     return () => {};
   }
 }
@@ -457,9 +574,12 @@ export async function fetchTeachingLogsAndTombstonesFromFirestore(): Promise<{
   activeLogs: TeachingLog[];
   tombstones: DeletedLogTombstone[];
 }> {
-  if (isFirestoreQuotaExhausted) return { activeLogs: [], tombstones: [] };
   try {
     const snapshot = await getDocs(collection(db, 'teachingLogs'));
+    if (quotaStatus.exhausted) {
+      quotaStatus = { exhausted: false, readExhausted: false, writeExhausted: false };
+      notifyQuotaListeners();
+    }
     const activeLogs: TeachingLog[] = [];
     const tombstones: DeletedLogTombstone[] = [];
     snapshot.forEach((docSnap) => {
@@ -490,7 +610,7 @@ export async function fetchTeachingLogsAndTombstonesFromFirestore(): Promise<{
     });
     return { activeLogs, tombstones };
   } catch (err) {
-    checkAndMarkQuotaError(err, 'fetchTeachingLogsAndTombstonesFromFirestore');
+    checkAndMarkQuotaError(err, 'fetchTeachingLogsAndTombstonesFromFirestore', OperationType.LIST, 'teachingLogs');
     return { activeLogs: [], tombstones: [] };
   }
 }
@@ -507,7 +627,7 @@ export async function fetchTeachingLogsFromFirestore(): Promise<TeachingLog[]> {
  * Save or replace a teaching log in Firestore (full replace so cleared/tombstone fields don't persist).
  */
 export async function saveTeachingLogToFirestore(log: TeachingLog): Promise<boolean> {
-  if (isFirestoreQuotaExhausted) return false;
+  if (quotaStatus.writeExhausted) return false;
   try {
     const logDocRef = doc(db, 'teachingLogs', log.id);
     const { isDeleted: _d, deletedAt: _da, sheetDeletePending: _sp, ...cleanLog } = log;
@@ -519,8 +639,7 @@ export async function saveTeachingLogToFirestore(log: TeachingLog): Promise<bool
     await setDoc(logDocRef, sanitized);
     return true;
   } catch (err) {
-    checkAndMarkQuotaError(err, 'saveTeachingLogToFirestore');
-    console.warn('saveTeachingLogToFirestore warning:', err);
+    checkAndMarkQuotaError(err, 'saveTeachingLogToFirestore', OperationType.WRITE, `teachingLogs/${log.id}`);
     return false;
   }
 }
@@ -533,7 +652,7 @@ export async function markTeachingLogDeletedInFirestore(
   logId: string,
   sheetDeletePending = true
 ): Promise<boolean> {
-  if (isFirestoreQuotaExhausted) return false;
+  if (quotaStatus.writeExhausted) return false;
   try {
     const logDocRef = doc(db, 'teachingLogs', logId);
     const nowIso = new Date().toISOString();
@@ -550,8 +669,7 @@ export async function markTeachingLogDeletedInFirestore(
     );
     return true;
   } catch (err) {
-    checkAndMarkQuotaError(err, 'markTeachingLogDeletedInFirestore');
-    console.warn('markTeachingLogDeletedInFirestore warning:', err);
+    checkAndMarkQuotaError(err, 'markTeachingLogDeletedInFirestore', OperationType.WRITE, `teachingLogs/${logId}`);
     return false;
   }
 }
@@ -560,12 +678,12 @@ export async function markTeachingLogDeletedInFirestore(
  * Hard-delete a teaching log document from Firestore.
  */
 export async function deleteTeachingLogFromFirestore(logId: string): Promise<void> {
-  if (isFirestoreQuotaExhausted) return;
+  if (quotaStatus.writeExhausted) return;
   try {
     const logDocRef = doc(db, 'teachingLogs', logId);
     await deleteDoc(logDocRef);
   } catch (err) {
-    checkAndMarkQuotaError(err, 'deleteTeachingLogFromFirestore');
+    checkAndMarkQuotaError(err, 'deleteTeachingLogFromFirestore', OperationType.DELETE, `teachingLogs/${logId}`);
   }
 }
 
@@ -576,7 +694,7 @@ export async function updateLogSyncStatusInFirestore(
   logId: string,
   syncedToGoogleSheets: boolean
 ): Promise<void> {
-  if (isFirestoreQuotaExhausted) return;
+  if (quotaStatus.writeExhausted) return;
   try {
     const logDocRef = doc(db, 'teachingLogs', logId);
     await setDoc(
@@ -588,7 +706,7 @@ export async function updateLogSyncStatusInFirestore(
       { merge: true }
     );
   } catch (err) {
-    checkAndMarkQuotaError(err, 'updateLogSyncStatusInFirestore');
+    checkAndMarkQuotaError(err, 'updateLogSyncStatusInFirestore', OperationType.UPDATE, `teachingLogs/${logId}`);
   }
 }
 
@@ -596,7 +714,7 @@ export async function updateLogSyncStatusInFirestore(
  * Delete all teaching logs from Firestore in chunks of 450.
  */
 export async function clearAllTeachingLogsFromFirestore(): Promise<number> {
-  if (isFirestoreQuotaExhausted) return 0;
+  if (quotaStatus.readExhausted || quotaStatus.writeExhausted) return 0;
   try {
     const snapshot = await getDocs(collection(db, 'teachingLogs'));
     if (snapshot.empty) return 0;
@@ -609,42 +727,28 @@ export async function clearAllTeachingLogsFromFirestore(): Promise<number> {
     }
     return snapshot.docs.length;
   } catch (err) {
-    checkAndMarkQuotaError(err, 'clearAllTeachingLogsFromFirestore');
+    checkAndMarkQuotaError(err, 'clearAllTeachingLogsFromFirestore', OperationType.DELETE, 'teachingLogs');
     return 0;
   }
 }
 
 /**
- * Delete all student documents from Firestore in chunks of 450.
+ * Clear student roster inside the single bundled document (1 write instead of 587 deletes).
  */
 export async function clearAllStudentsFromFirestore(
   adminEmail = 'lukmarn.doloh@bangmaruad.ac.th'
 ): Promise<number> {
-  if (isFirestoreQuotaExhausted) return 0;
+  if (quotaStatus.writeExhausted) return 0;
   try {
-    const snapshot = await getDocs(collection(db, 'students'));
-    if (snapshot.empty) return 0;
-
-    const BATCH_SIZE = 450;
-    for (let i = 0; i < snapshot.docs.length; i += BATCH_SIZE) {
-      const batch = writeBatch(db);
-      snapshot.docs.slice(i, i + BATCH_SIZE).forEach((d) => batch.delete(d.ref));
-      await batch.commit();
-    }
-
-    await setDoc(
-      doc(db, 'school_config', 'students_metadata'),
-      {
-        totalCount: 0,
-        updatedAt: new Date().toISOString(),
-        updatedBy: adminEmail,
-      },
-      { merge: true }
-    );
-
-    return snapshot.docs.length;
+    await setDoc(doc(db, 'school_config', STUDENTS_BUNDLE_DOC_ID), {
+      students: [],
+      totalCount: 0,
+      updatedAt: new Date().toISOString(),
+      updatedBy: adminEmail,
+    });
+    return 1;
   } catch (err) {
-    checkAndMarkQuotaError(err, 'clearAllStudentsFromFirestore');
+    checkAndMarkQuotaError(err, 'clearAllStudentsFromFirestore', OperationType.WRITE, `school_config/${STUDENTS_BUNDLE_DOC_ID}`);
     return 0;
   }
 }

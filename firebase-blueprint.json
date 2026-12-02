@@ -26,9 +26,13 @@
         "dataVersion": { "type": "string" },
         "studentRosterUpdatedAt": { "type": "string" },
         "logsClearedAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "totalCount": { "type": "number" },
+        "students": { "type": "array" },
+        "teachers": { "type": "array" }
       },
-      "required": ["schoolName", "adminEmail"]
+      "required": ["updatedAt"]
     },
     "Student": {
       "title": "Student",

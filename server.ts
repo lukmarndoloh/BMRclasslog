@@ -127,7 +127,15 @@ function readDb() {
       }
     }
     if (!Array.isArray(parsed.teachers) || parsed.teachers.length < DEFAULT_TEACHERS.length) {
-      parsed.teachers = DEFAULT_TEACHERS;
+      const existingSigById = new Map<string, string>(
+        Array.isArray(parsed.teachers)
+          ? parsed.teachers.filter((t: any) => t?.id && t?.signatureUrl).map((t: any) => [t.id, t.signatureUrl])
+          : []
+      );
+      parsed.teachers = DEFAULT_TEACHERS.map((t) => ({
+        ...t,
+        signatureUrl: existingSigById.get(t.id) || t.signatureUrl,
+      }));
       dirty = true;
     } else {
       const cleanedTeachers = deduplicateTeachers(parsed.teachers);

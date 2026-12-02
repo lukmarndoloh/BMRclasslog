@@ -941,18 +941,23 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       confirmText: 'โหลดข้อมูลทางการ',
       isDanger: false,
       onConfirm: async () => {
+        const sigById = new Map(teachers.filter((t) => t.signatureUrl).map((t) => [t.id, t.signatureUrl]));
+        const restoredTeachers = DEFAULT_TEACHERS.map((t) => ({
+          ...t,
+          signatureUrl: sigById.get(t.id) || t.signatureUrl,
+        }));
         setStudents(DEFAULT_STUDENTS);
-        setTeachers(DEFAULT_TEACHERS);
+        setTeachers(restoredTeachers);
         localStorage.setItem('teacher_app_students_v2', JSON.stringify(DEFAULT_STUDENTS));
-        localStorage.setItem('teacher_app_teachers_v2', JSON.stringify(DEFAULT_TEACHERS));
+        localStorage.setItem('teacher_app_teachers_v2', JSON.stringify(restoredTeachers));
         try {
           await Promise.all([
             saveStudentsToFirestore(DEFAULT_STUDENTS, 'lukmarn.doloh@bangmaruad.ac.th'),
-            saveTeachersToFirestore(DEFAULT_TEACHERS, 'lukmarn.doloh@bangmaruad.ac.th'),
+            saveTeachersToFirestore(restoredTeachers, 'lukmarn.doloh@bangmaruad.ac.th'),
           ]);
         } catch {}
         setConfirmModal((prev) => ({ ...prev, isOpen: false }));
-        showToast(`โหลดรายชื่อนักเรียนทางการ ${DEFAULT_STUDENTS.length} คน และคุณครู ${DEFAULT_TEACHERS.length} ท่าน เรียบร้อยแล้ว!`);
+        showToast(`โหลดรายชื่อนักเรียนทางการ ${DEFAULT_STUDENTS.length} คน และคุณครู ${restoredTeachers.length} ท่าน เรียบร้อยแล้ว!`);
       },
     });
   };

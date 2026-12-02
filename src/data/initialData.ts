@@ -104,6 +104,7 @@ export const DEFAULT_TEACHERS: Teacher[] = [
   { id: 't-41', name: 'นายมัรวาน ดอเลาะ', email: 'marwan.dol@bangmaruad.ac.th', homeroomClassroomId: 'p3_2', homeroomClassName: 'ป.3/2', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 3/2' },
   { id: 't-42', name: 'มาหามะอามิน เจ๊ะเห็ง', email: 'mahamaharmin.jeh@bangmaruad.ac.th' },
   { id: 't-43', name: 'นูรีซัน เตาะสาตู', email: 'nureezan.toh@bangmaruad.ac.th' },
+  { id: 't-44', name: 'อามานี ซากา', email: 'amanee.sak@bangmaruad.ac.th' },
 ];
 
 const BLOCKED_CORE_NAMES = new Set([
