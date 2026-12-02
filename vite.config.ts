@@ -28,6 +28,7 @@ function versionManifestPlugin(): Plugin {
 
 export default defineConfig(() => {
   return {
+    base: process.env.GITHUB_ACTIONS ? '/BMRclasslog/' : '/',
     plugins: [react(), tailwindcss(), versionManifestPlugin()],
     define: {
       'import.meta.env.VITE_APP_BUILD_ID': JSON.stringify(APP_BUILD_ID),
@@ -63,9 +64,4 @@ export default defineConfig(() => {
       },
     },
   };
-});
-
-export default defineConfig({
-  base: process.env.GITHUB_ACTIONS ? '/BMRclasslog/' : '/',
-  plugins: [react()],
 });
