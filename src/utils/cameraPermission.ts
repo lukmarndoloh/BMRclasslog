@@ -1,7 +1,9 @@
 export type RememberedCameraState = 'granted' | 'denied' | 'prompt';
+export type RememberedPhotoState = 'granted' | 'denied' | 'prompt';
 
 const CAMERA_PERMISSION_KEY = 'teacher_app_camera_permission_v1';
 const LEGACY_CAMERA_KEY = 'teacher_app_camera_authorized_v1';
+const PHOTO_PERMISSION_KEY = 'teacher_app_photo_permission_v1';
 
 interface StoredCameraPermission {
   state: RememberedCameraState;
@@ -49,6 +51,41 @@ export function clearRememberedCameraPermission(): void {
   try {
     localStorage.removeItem(CAMERA_PERMISSION_KEY);
     localStorage.removeItem(LEGACY_CAMERA_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getRememberedPhotoPermission(): RememberedPhotoState | null {
+  try {
+    const raw = localStorage.getItem(PHOTO_PERMISSION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StoredCameraPermission;
+      if (parsed?.state === 'granted' || parsed?.state === 'denied' || parsed?.state === 'prompt') {
+        return parsed.state;
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+export function setRememberedPhotoPermission(state: RememberedPhotoState): void {
+  try {
+    const payload: StoredCameraPermission = {
+      state,
+      updatedAt: new Date().toISOString(),
+    };
+    localStorage.setItem(PHOTO_PERMISSION_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function clearRememberedPhotoPermission(): void {
+  try {
+    localStorage.removeItem(PHOTO_PERMISSION_KEY);
   } catch {
     // Ignore storage errors
   }

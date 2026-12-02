@@ -5,7 +5,7 @@ import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { DEFAULT_STUDENTS } from './src/data/studentsData';
-import { isBlockedPersonName, filterBlockedPeople, deduplicateTeachers, deduplicateStudents } from './src/data/initialData';
+import { isBlockedPersonName, filterBlockedPeople, deduplicateTeachers, deduplicateStudents, DEFAULT_TEACHERS } from './src/data/initialData';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,51 +57,7 @@ const DEFAULT_CLASSROOMS = [
   { id: 'm3_2', name: 'ม.3/2', grade: 'ม.3', room: '2', homeroomTeacherName: 'นายฮัสสัน ฮาแว' },
 ];
 
-const DEFAULT_TEACHERS = [
-  { id: 't-admin', name: 'นายลุกมาน ดอเลาะ', email: 'lukmarn.doloh@bangmaruad.ac.th', roleTitle: 'รองผู้อำนวยการโรงเรียนบ้านบางมะรวด' },
-  { id: 't-01', name: 'อาฟีฟะห์ อาลีแก' },
-  { id: 't-02', name: 'นายฮัสสัน ฮาแว', homeroomClassroomId: 'm3_2', homeroomClassName: 'ม.3/2', roleTitle: 'ครูประจำชั้นมัธยมศึกษาปีที่ 3/2' },
-  { id: 't-03', name: 'นูรียัน แมเราะ' },
-  { id: 't-04', name: 'นางสาวอิลฮัม สแลแม', homeroomClassroomId: 'p4_2', homeroomClassName: 'ป.4/2', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 4/2' },
-  { id: 't-05', name: 'นางสาวญาณี กาดเส็น', homeroomClassroomId: 'm1_1', homeroomClassName: 'ม.1/1', roleTitle: 'ครูประจำชั้นมัธยมศึกษาปีที่ 1/1' },
-  { id: 't-06', name: 'นางสาวรอฮานิ่ง สะดียามู', homeroomClassroomId: 'm1_2', homeroomClassName: 'ม.1/2', roleTitle: 'ครูประจำชั้นมัธยมศึกษาปีที่ 1/2' },
-  { id: 't-07', name: 'นางสาวนุรซีกีน เพชรเบ็ญวาฮับ', homeroomClassroomId: 'm3_1', homeroomClassName: 'ม.3/1', roleTitle: 'ครูประจำชั้นมัธยมศึกษาปีที่ 3/1' },
-  { id: 't-08', name: 'นางซอฟียะห์ เจ๊ะสนิ', homeroomClassroomId: 'p5_1', homeroomClassName: 'ป.5/1', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 5/1' },
-  { id: 't-09', name: 'ซาปียะห์ ดือราฮิง' },
-  { id: 't-10', name: 'จามรี ถาวรสุข' },
-  { id: 't-11', name: 'ไลลา สะดี' },
-  { id: 't-12', name: 'ฟัรฮาม เจ๊ะแม' },
-  { id: 't-13', name: 'ฟารีดา ยูนุ' },
-  { id: 't-14', name: 'นางสาวรอยดา อับดุลลาเต๊ะ', homeroomClassroomId: 'p6_1', homeroomClassName: 'ป.6/1', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 6/1' },
-  { id: 't-15', name: 'นางสาวซาวาด๊ะ แยนา', homeroomClassroomId: 'm2_1', homeroomClassName: 'ม.2/1', roleTitle: 'ครูประจำชั้นมัธยมศึกษาปีที่ 2/1' },
-  { id: 't-16', name: 'นากีบะห์ ปียา' },
-  { id: 't-17', name: 'นางสาวอาวาตีฟ เจะอาแว', homeroomClassroomId: 'p6_2', homeroomClassName: 'ป.6/2', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 6/2' },
-  { id: 't-18', name: 'นางสาวนูรมา ดอเลาะ', homeroomClassroomId: 'p3_1', homeroomClassName: 'ป.3/1', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 3/1' },
-  { id: 't-19', name: 'นารีมะห์ สาและ' },
-  { id: 't-20', name: 'ฟาดีละห์ นิสะนิ' },
-  { id: 't-21', name: 'นูรีซา บือซา' },
-  { id: 't-22', name: 'มูหัมมัดซากี ตาเฮร์' },
-  { id: 't-23', name: 'นางซียานุง อาลี', homeroomClassroomId: 'm2_2', homeroomClassName: 'ม.2/2', roleTitle: 'ครูประจำชั้นมัธยมศึกษาปีที่ 2/2' },
-  { id: 't-24', name: 'สารีปะ มามะ' },
-  { id: 't-25', name: 'นูรีซา อาแว' },
-  { id: 't-26', name: 'อัซรีนา ดือราแม' },
-  { id: 't-27', name: 'นางรูฮายา ยะเอ๊ะ', homeroomClassroomId: 'p1_1', homeroomClassName: 'ป.1/1', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 1/1' },
-  { id: 't-28', name: 'ลาตีฟะห์ ลาเตะ' },
-  { id: 't-29', name: 'นางสาวนูรฟาตีฮะห์ ยาโฮะ', homeroomClassroomId: 'p1_2', homeroomClassName: 'ป.1/2', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 1/2' },
-  { id: 't-30', name: 'มารีแย ปูแล' },
-  { id: 't-31', name: 'นางนูไฮนี เจ๊ะมะสาแล', homeroomClassroomId: 'p2_2', homeroomClassName: 'ป.2/2', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 2/2' },
-  { id: 't-32', name: 'นางสาวซากีนะ อาลีเยาะ', homeroomClassroomId: 'p2_1', homeroomClassName: 'ป.2/1', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 2/1' },
-  { id: 't-33', name: 'สุไรนี สามะ' },
-  { id: 't-34', name: 'อัฮหมัดฟารูก เมาสู' },
-  { id: 't-36', name: 'นูรุนนูฮา มะเยะ' },
-  { id: 't-37', name: 'นูรเรีย มะหนิ' },
-  { id: 't-38', name: 'ซาบือรี เถาะ' },
-  { id: 't-39', name: 'นางสาวนูรุลซัลวา กาเราะ', homeroomClassroomId: 'p5_2', homeroomClassName: 'ป.5/2', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 5/2' },
-  { id: 't-40', name: 'นางสาวโสรายา มะแซ', homeroomClassroomId: 'p4_1', homeroomClassName: 'ป.4/1', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 4/1' },
-  { id: 't-41', name: 'นายมัรวาน ดอเลาะ', homeroomClassroomId: 'p3_2', homeroomClassName: 'ป.3/2', roleTitle: 'ครูประจำชั้นประถมศึกษาปีที่ 3/2' },
-  { id: 't-42', name: 'มาหามะอามิน เจ๊ะเห็ง' },
-  { id: 't-43', name: 'นูรีซัน เตาะสาตู' },
-];
+// DEFAULT_TEACHERS (with official @bangmaruad.ac.th emails) and DEFAULT_STUDENTS are imported from ./src/data/*
 
 // DEFAULT_STUDENTS (587 students) is imported from ./src/data/studentsData
 
@@ -175,7 +131,10 @@ function readDb() {
       dirty = true;
     } else {
       const cleanedTeachers = deduplicateTeachers(parsed.teachers);
-      if (cleanedTeachers.length !== parsed.teachers.length) {
+      const emailChanged =
+        cleanedTeachers.length !== parsed.teachers.length ||
+        cleanedTeachers.some((ct: any, idx: number) => ct.email !== parsed.teachers[idx]?.email);
+      if (emailChanged) {
         parsed.teachers = cleanedTeachers;
         dirty = true;
       }

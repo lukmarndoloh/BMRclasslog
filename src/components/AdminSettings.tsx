@@ -160,6 +160,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
   const studentFileInputRef = useRef<HTMLInputElement | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
   const teacherSigInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadingSigTeacherIdRef = useRef<string | null>(null);
 
   // Filter & sort students by selected classroom
   const currentClassStudents = students.filter((s) => s.classroomId === selectedClassId);
@@ -434,7 +435,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
   const handleTeacherSignatureFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    const targetId = uploadingSigTeacherId;
+    const targetId = uploadingSigTeacherIdRef.current || uploadingSigTeacherId;
     e.target.value = '';
     if (!file || !targetId) return;
 
@@ -449,6 +450,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     } catch (err: any) {
       showToast(`อัปโหลดลายเซ็นไม่สำเร็จ: ${err?.message || 'ไฟล์ภาพไม่รองรับ'}`, 'error');
     } finally {
+      uploadingSigTeacherIdRef.current = null;
       setUploadingSigTeacherId(null);
     }
   };
@@ -1529,6 +1531,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                           <button
                             type="button"
                             onClick={() => {
+                              uploadingSigTeacherIdRef.current = t.id;
                               setUploadingSigTeacherId(t.id);
                               teacherSigInputRef.current?.click();
                             }}
@@ -1550,6 +1553,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            uploadingSigTeacherIdRef.current = t.id;
                             setUploadingSigTeacherId(t.id);
                             teacherSigInputRef.current?.click();
                           }}

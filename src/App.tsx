@@ -10,6 +10,7 @@ import {
   deduplicateTeachers,
   deduplicateStudents,
   filterBlockedPeople,
+  resolveOfficialThaiTeacherNameByEmail,
 } from './data/initialData';
 import { Period, Classroom, Student, Teacher, TeachingLog, AppConfig, DeletedLogTombstone } from './types';
 import { initAuth, googleSignIn, logout as fbLogout, getRememberedAuthUser } from './services/firebase';
@@ -254,6 +255,11 @@ export default function App() {
   });
 
   const [teacherName, setTeacherName] = useState<string>(() => {
+    const remembered = getRememberedAuthUser();
+    if (remembered?.email) {
+      const officialName = resolveOfficialThaiTeacherNameByEmail(remembered.email);
+      if (officialName) return officialName;
+    }
     return localStorage.getItem(STORAGE_KEYS.TEACHER_NAME) || 'นายลุกมาน ดอเลาะ';
   });
 
@@ -553,17 +559,21 @@ export default function App() {
     if (!user) return 'ครูผู้สอน';
     const email = (user.email || '').toLowerCase().trim();
 
-    // Check teacher list for matched email
+    // 1. Check teacher list for matched email
     const matched = teacherList.find((t) => t.email && t.email.toLowerCase().trim() === email);
     if (matched) return matched.name;
 
-    // Check if displayName is in Thai (contains Thai characters)
+    // 2. Check official email-to-Thai-name mapping
+    const officialByEmail = resolveOfficialThaiTeacherNameByEmail(email);
+    if (officialByEmail) return officialByEmail;
+
+    // 3. Check if displayName is in Thai (contains Thai characters)
     const displayName = user.displayName || '';
     if (/[\u0E00-\u0E7F]/.test(displayName)) {
       return displayName;
     }
 
-    // Default fallback based on common school users or email prefix
+    // 4. Default fallback based on common school users or email prefix
     if (email.startsWith('lukmarn')) {
       return 'นายลุกมาน ดอเลาะ';
     }
@@ -595,13 +605,12 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Re-sync Thai teacher name if master teacher list arrives from cloud after auth restores
+  // Re-sync Thai teacher name if master teacher list arrives from cloud or email mapping matches
   useEffect(() => {
     if (!googleUser?.email) return;
-    const email = googleUser.email.toLowerCase().trim();
-    const matched = teachers.find((t) => t.email && t.email.toLowerCase().trim() === email);
-    if (matched?.name) {
-      setTeacherName(matched.name);
+    const resolved = resolveThaiTeacherName(googleUser, teachers);
+    if (resolved && /[\u0E00-\u0E7F]/.test(resolved)) {
+      setTeacherName(resolved);
     }
   }, [teachers, googleUser]);
 
@@ -936,11 +945,17 @@ export default function App() {
               return dedupedCentral.length >= DEFAULT_TEACHERS.length ? dedupedCentral : DEFAULT_TEACHERS;
             }
             const cleanPrev = deduplicateTeachers(prev);
-            return cleanPrev.length < DEFAULT_TEACHERS.length
-              ? DEFAULT_TEACHERS
-              : cleanPrev.length === prev.length
-              ? prev
-              : cleanPrev;
+            if (cleanPrev.length < DEFAULT_TEACHERS.length) {
+              return DEFAULT_TEACHERS;
+            }
+            const centralMap = new Map(dedupedCentral.map((t) => [t.id, t]));
+            return cleanPrev.map((t) => {
+              const centralT = centralMap.get(t.id);
+              if (!t.signatureUrl && centralT?.signatureUrl) {
+                return { ...t, signatureUrl: centralT.signatureUrl };
+              }
+              return t;
+            });
           });
         }
 
