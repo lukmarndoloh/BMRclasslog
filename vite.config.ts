@@ -64,3 +64,8 @@ export default defineConfig(() => {
     },
   };
 });
+
+export default defineConfig({
+  base: process.env.GITHUB_ACTIONS ? '/BMRclasslog/' : '/',
+  plugins: [react()],
+});
