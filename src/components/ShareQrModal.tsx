@@ -9,7 +9,7 @@ interface ShareQrModalProps {
   schoolName: string;
 }
 
-export const APP_TARGET_URL = 'https://bmrlog.netlify.app/';
+export const APP_TARGET_URL = 'https://lukmarndoloh.github.io/BMRclasslog/';
 
 export const ShareQrModal: React.FC<ShareQrModalProps> = ({
   isOpen,

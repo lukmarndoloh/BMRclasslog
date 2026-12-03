@@ -41,6 +41,7 @@ import {
 } from './services/firestoreSync';
 import { Navbar } from './components/Navbar';
 import { SecureTeacherLogin } from './components/SecureTeacherLogin';
+import { ShareQrModal } from './components/ShareQrModal';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2, AlertTriangle, ExternalLink } from 'lucide-react';
@@ -56,9 +57,6 @@ const AdminDashboard = lazyWithRetry(() =>
 );
 const AdminSettings = lazyWithRetry(() =>
   import('./components/AdminSettings').then((m) => ({ default: m.AdminSettings }))
-);
-const ShareQrModal = lazyWithRetry(() =>
-  import('./components/ShareQrModal').then((m) => ({ default: m.ShareQrModal }))
 );
 
 // Local storage keys
@@ -229,11 +227,26 @@ export default function App() {
   });
 
   const [subjects, setSubjects] = useState<string[]>(() => {
+    const SCHEMA_KEY = 'teacher_app_subjects_schema_v1';
     try {
       localStorage.removeItem('teacher_app_subjects_v2');
+      const storedVersion = localStorage.getItem(SCHEMA_KEY);
+      const saved = localStorage.getItem(STORAGE_KEYS.SUBJECTS);
+      if (saved && storedVersion === SUBJECTS_SCHEMA_VERSION) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+      localStorage.setItem(SCHEMA_KEY, SUBJECTS_SCHEMA_VERSION);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const merged = Array.from(new Set([...DEFAULT_SUBJECTS, ...parsed]));
+          localStorage.setItem(STORAGE_KEYS.SUBJECTS, JSON.stringify(merged));
+          return merged;
+        }
+      }
     } catch {}
-    const saved = localStorage.getItem(STORAGE_KEYS.SUBJECTS);
-    return saved ? JSON.parse(saved) : DEFAULT_SUBJECTS;
+    return DEFAULT_SUBJECTS;
   });
 
   const [classrooms, setClassrooms] = useState<Classroom[]>(() => {
@@ -1472,13 +1485,11 @@ export default function App() {
           onOpenQrModal={() => setQrModalOpen(true)}
         />
         {qrModalOpen && (
-          <Suspense fallback={null}>
-            <ShareQrModal
-              isOpen={qrModalOpen}
-              onClose={() => setQrModalOpen(false)}
-              schoolName={config.schoolName}
-            />
-          </Suspense>
+          <ShareQrModal
+            isOpen={qrModalOpen}
+            onClose={() => setQrModalOpen(false)}
+            schoolName={config.schoolName}
+          />
         )}
       </>
     );
@@ -1704,13 +1715,11 @@ export default function App() {
 
       {/* Share / QR Code Modal */}
       {qrModalOpen && (
-        <Suspense fallback={null}>
-          <ShareQrModal
-            isOpen={qrModalOpen}
-            onClose={() => setQrModalOpen(false)}
-            schoolName={config.schoolName}
-          />
-        </Suspense>
+        <ShareQrModal
+          isOpen={qrModalOpen}
+          onClose={() => setQrModalOpen(false)}
+          schoolName={config.schoolName}
+        />
       )}
     </div>
   );

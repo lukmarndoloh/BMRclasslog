@@ -11,7 +11,7 @@ export const DEFAULT_PERIODS: Period[] = [
   { id: 8, name: 'คาบที่ 8', time: '14.50-15.40', startTime: '14:50', endTime: '15:40' },
 ];
 
-export const SUBJECTS_SCHEMA_VERSION = '2026-11-30-v3';
+export const SUBJECTS_SCHEMA_VERSION = '2026-12-02-v4';
 
 export const DEFAULT_SUBJECTS: string[] = [
   'ภาษาไทย',
@@ -36,6 +36,7 @@ export const DEFAULT_SUBJECTS: string[] = [
   'อัล-อัคลาก',
   'ภาษาอาหรับ',
   'ภาษามลายู',
+  'โฮมรูม',
 ];
 
 // ป.1 ถึง ม.3 แต่ละชั้นมี 2 ห้อง (1/1 และ 1/2) รวม 18 ห้อง พร้อมกำหนดครูประจำชั้นอย่างเป็นทางการ
