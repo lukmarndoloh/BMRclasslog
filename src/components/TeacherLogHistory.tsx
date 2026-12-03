@@ -191,7 +191,7 @@ export const TeacherLogHistory: React.FC<TeacherLogHistoryProps> = ({
     reader.onload = (event) => {
       const img = new Image();
       img.onload = () => {
-        const maxDimension = 960;
+        const maxDimension = 480;
         let width = img.width;
         let height = img.height;
         if (width > maxDimension || height > maxDimension) {
@@ -209,7 +209,12 @@ export const TeacherLogHistory: React.FC<TeacherLogHistoryProps> = ({
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
-          setEditPhotoUrl(canvas.toDataURL('image/jpeg', 0.72));
+          let compactUrl = canvas.toDataURL('image/jpeg', 0.5);
+          for (const quality of [0.42, 0.34, 0.28]) {
+            if (compactUrl.length <= 42000) break;
+            compactUrl = canvas.toDataURL('image/jpeg', quality);
+          }
+          setEditPhotoUrl(compactUrl);
         } else {
           setEditPhotoUrl(event.target?.result as string);
         }

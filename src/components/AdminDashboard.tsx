@@ -52,6 +52,7 @@ interface AdminDashboardProps {
   ) => Promise<{ sheetSynced: boolean; sheetError?: string } | void> | void;
   onDeleteLog: (id: string) => Promise<{ sheetDeleted: boolean; queuedForAdmin: boolean } | void> | void;
   onRefreshLogs?: () => Promise<void>;
+  onGoogleSignIn?: () => void;
   firestoreQuotaExhausted?: boolean;
 }
 
@@ -72,6 +73,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onUpdateLog,
   onDeleteLog,
   onRefreshLogs,
+  onGoogleSignIn,
   firestoreQuotaExhausted = false,
 }) => {
   const getTodayDateStr = () => {
@@ -668,37 +670,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </div>
 
-      {/* Firestore Quota Exhausted Alert inside Dashboard (Admin only) */}
+      {/* Free Google Sheet Fallback Notice inside Dashboard (Admin only) */}
       {isAdmin && firestoreQuotaExhausted && (
-        <div className="bg-gradient-to-r from-amber-50 to-orange-50 border border-amber-300 rounded-2xl p-4 shadow-sm space-y-2 text-xs text-amber-950">
+        <div className="bg-gradient-to-r from-amber-50 to-emerald-50 border border-amber-300 rounded-2xl p-4 shadow-sm space-y-2 text-xs text-amber-950">
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
-            <div className="space-y-1 flex-1">
+            <div className="space-y-1.5 flex-1">
               <h3 className="font-bold text-sm text-amber-950">
-                ไม่สามารถดึงข้อมูลล่าสุดจาก Firestore ได้ชั่วคราว (Quota exceeded)
+                โหมดใช้งานฟรีผ่าน Google Sheet 100% (โควตาอ่านฟรี Firestore รายวันครบชั่วคราว)
               </h3>
               <p className="text-amber-900 leading-relaxed">
-                ขณะนี้ฐานข้อมูล Cloud Firestore ใช้โควตาการอ่านฟรีรายวันครบแล้ว จึงยังไม่แสดงรายการที่ครูกรอกมาจากอุปกรณ์อื่นชั่วคราว โดยระบบจะรีเซ็ตโควตาอัตโนมัติในวันถัดไป (และระบบได้ปรับโครงสร้างรายชื่อนักเรียน/ครูให้เหลือเพียง 2 เอกสารเพื่อลดโควตาการอ่านลงกว่า 99% แล้ว)
+                {accessToken && config.spreadsheetId
+                  ? 'ครูทุกคนยังบันทึกข้อมูลได้ตามปกติ • ระบบกำลังดึงข้อมูลสรุปรายวันและรายห้องจาก Google Sheet ของโรงเรียนมาแสดงให้อัตโนมัติฟรี โดยไม่เสียค่าใช้จ่ายรายเดือน (โควตา Firestore ฟรีจะรีเซ็ตใหม่ในวันถัดไป)'
+                  : 'ครูทุกคนยังบันทึกข้อมูลได้ตามปกติ • กดปุ่ม "เชื่อม Google Sheet เพื่อดูข้อมูลฟรี" เพื่อดึงรายการที่ครูบันทึกทั้งหมดจาก Google Sheet มาแสดงบนแดชบอร์ดนี้ฟรีทันที'}
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <a
-                  href="https://console.firebase.google.com/project/gen-lang-client-0148979283/firestore/databases/ai-studio-7b62faff-8f44-41f1-9153-34b26fd75ff5/data?openUpgradeDialog=true"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl transition"
-                >
-                  <span>เปิดฐานข้อมูล / อัปเกรดแผน Firestore</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-                <a
-                  href="https://firebase.google.com/pricing#cloud-firestore"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 px-3 py-1.5 bg-white hover:bg-amber-100 text-amber-900 font-semibold rounded-xl border border-amber-300 transition"
-                >
-                  <span>ดูรายละเอียดโควตา Spark Plan</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
+                {!accessToken && onGoogleSignIn && config.spreadsheetId && (
+                  <button
+                    type="button"
+                    onClick={onGoogleSignIn}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl transition cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>เชื่อม Google Sheet เพื่อดูข้อมูลฟรี</span>
+                  </button>
+                )}
+                {accessToken && onRefreshLogs && (
+                  <button
+                    type="button"
+                    onClick={handleRefreshDashboard}
+                    disabled={isRefreshingLogs}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl transition cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingLogs ? 'animate-spin' : ''}`} />
+                    <span>ดึงข้อมูลจาก Google Sheet ฟรีทันที</span>
+                  </button>
+                )}
+                {config.spreadsheetUrl && (
+                  <a
+                    href={config.spreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 bg-white hover:bg-amber-100 text-amber-900 font-semibold rounded-xl border border-amber-300 transition"
+                  >
+                    <span>เปิด Google Sheet กลาง</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
               </div>
             </div>
           </div>

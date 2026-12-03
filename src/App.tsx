@@ -18,6 +18,7 @@ import { ensureCameraPermissionOnce } from './utils/cameraPermission';
 import {
   updateTeachingLogInSheet,
   deleteTeachingLogFromSheet,
+  fetchTeachingLogsFromSheet,
 } from './services/googleSheets';
 import {
   subscribeSchoolConfig,
@@ -38,13 +39,14 @@ import {
   subscribeFirestoreQuotaStatus,
   getFirestoreQuotaStatus,
   FirestoreQuotaStatus,
+  FirestoreLogScope,
 } from './services/firestoreSync';
 import { Navbar } from './components/Navbar';
 import { SecureTeacherLogin } from './components/SecureTeacherLogin';
 import { ShareQrModal } from './components/ShareQrModal';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
-import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2, AlertTriangle, ExternalLink } from 'lucide-react';
+import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2, AlertTriangle } from 'lucide-react';
 
 const TeacherLogForm = lazyWithRetry(() =>
   import('./components/TeacherLogForm').then((m) => ({ default: m.TeacherLogForm }))
@@ -162,6 +164,8 @@ export default function App() {
 
   const cloudLogsRef = useRef<TeachingLog[]>([]);
   const hasCloudSnapshotRef = useRef<boolean>(false);
+  const sheetLogsRef = useRef<TeachingLog[]>([]);
+  const hasSheetDataRef = useRef<boolean>(false);
   const serverLogsRef = useRef<TeachingLog[]>([]);
   const hasServerDataRef = useRef<boolean>(false);
   const logsClearedAtRef = useRef<string>(localStorage.getItem(STORAGE_KEYS.LOGS_CLEARED_AT) || '');
@@ -193,6 +197,15 @@ export default function App() {
   const skipNextTeacherPostRef = useRef<boolean>(true);
   const didMountStorageWriteRef = useRef<boolean>(false);
   const didMigrateSubjectsToCloudRef = useRef<boolean>(false);
+  const cloudUnsubsRef = useRef<(() => void)[]>([]);
+  const logsUnsubRef = useRef<(() => void) | null>(null);
+  const activeLogScopeKeyRef = useRef<string>('');
+  const listenersAttachedRef = useRef<boolean>(false);
+  const lastSyncedLoginUidRef = useRef<string | null>(null);
+  const lastInteractiveLoginAtRef = useRef<number>(0);
+  const isLoginSyncRunningRef = useRef<boolean>(false);
+  const isPullingSheetRef = useRef<boolean>(false);
+  const loginSyncBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Auth state (restores optimistically from localStorage on frame 1 so app opens immediately)
   const [googleUser, setGoogleUser] = useState<any>(() => {
@@ -301,6 +314,8 @@ export default function App() {
     const saved = localStorage.getItem(STORAGE_KEYS.CONFIG);
     return saved ? JSON.parse(saved) : DEFAULT_CONFIG;
   });
+  const configRef = useRef<AppConfig>(config);
+  configRef.current = config;
 
   const [teacherName, setTeacherName] = useState<string>(() => {
     const remembered = getRememberedAuthUser();
@@ -351,6 +366,28 @@ export default function App() {
 
   const isHomeroomTeacher = Boolean(homeroomClassroomId) || UNASSIGNED_HOMEROOM_TEST_EMAILS.has(userEmail);
 
+  const firestoreLogScope = useMemo<FirestoreLogScope>(() => {
+    if (isAdmin || UNASSIGNED_HOMEROOM_TEST_EMAILS.has(userEmail)) {
+      return { role: 'admin', email: googleUser?.email || userEmail };
+    }
+    if (homeroomClassroomId) {
+      return {
+        role: 'homeroom',
+        email: googleUser?.email || userEmail,
+        teacherName,
+        classroomId: homeroomClassroomId,
+      };
+    }
+    return {
+      role: 'teacher',
+      email: googleUser?.email || userEmail,
+      teacherName,
+    };
+  }, [isAdmin, userEmail, googleUser?.email, homeroomClassroomId, teacherName]);
+
+  const firestoreLogScopeRef = useRef<FirestoreLogScope>(firestoreLogScope);
+  firestoreLogScopeRef.current = firestoreLogScope;
+
   // Enforce access control:
   // Admin: form, history, dashboard, settings
   // Homeroom teacher: form, history, dashboard
@@ -385,6 +422,8 @@ export default function App() {
     }
     return [];
   });
+  const logsRef = useRef<TeachingLog[]>(logs);
+  logsRef.current = logs;
 
   const persistTombstones = () => {
     try {
@@ -421,6 +460,7 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.LOGS_CLEARED_AT, clearedAtIso);
 
     cloudLogsRef.current = cloudLogsRef.current.filter((l) => getLogRevisionTime(l) > incomingMs);
+    sheetLogsRef.current = sheetLogsRef.current.filter((l) => getLogRevisionTime(l) > incomingMs);
     serverLogsRef.current = serverLogsRef.current.filter((l) => getLogRevisionTime(l) > incomingMs);
     for (const [id, pending] of pendingLocalUpsertsRef.current.entries()) {
       if (getLogRevisionTime(pending) <= incomingMs) {
@@ -481,13 +521,19 @@ export default function App() {
     }
   };
 
-  // Authoritative reconciliation: builds live logs from Firestore + server DB + pending optimistic writes
-  // so remote edits & deletions ALWAYS reflect immediately on Admin and all connected users.
+  // Authoritative reconciliation: builds live logs from Firestore + Google Sheet + server DB + pending optimistic writes
+  // Preserves local/cached photos & signatures when merging against lightweight Sheet rows.
   const reconcileLogsState = () => {
     const clearedMs = getIsoMs(logsClearedAtRef.current);
 
     setLogs((prev) => {
       const candidateMap = new Map<string, TeachingLog>();
+      const localMediaCache = new Map<string, { photoUrl?: string; signatureUrl?: string }>();
+      prev.forEach((p) => {
+        if (p?.id && (p.photoUrl || p.signatureUrl)) {
+          localMediaCache.set(p.id, { photoUrl: p.photoUrl, signatureUrl: p.signatureUrl });
+        }
+      });
 
       const consider = (raw: TeachingLog) => {
         if (!raw || !raw.id || raw.id.startsWith('LOG-sample-') || raw.isDeleted) return;
@@ -505,26 +551,50 @@ export default function App() {
           persistTombstones();
         }
 
-        const existing = candidateMap.get(candidate.id);
+        const cachedMedia = localMediaCache.get(candidate.id);
+        const enrichedCandidate: TeachingLog = {
+          ...candidate,
+          photoUrl: candidate.photoUrl || cachedMedia?.photoUrl || '',
+          signatureUrl: candidate.signatureUrl || cachedMedia?.signatureUrl || '',
+        };
+
+        const existing = candidateMap.get(enrichedCandidate.id);
         if (!existing) {
-          candidateMap.set(candidate.id, candidate);
+          candidateMap.set(enrichedCandidate.id, enrichedCandidate);
           return;
         }
 
         const existingRev = getLogRevisionTime(existing);
-        if (candRev > existingRev) {
-          candidateMap.set(candidate.id, candidate);
-        } else if (candRev === existingRev && candidate.syncedToGoogleSheets && !existing.syncedToGoogleSheets) {
-          candidateMap.set(candidate.id, { ...existing, syncedToGoogleSheets: true });
-        }
+        const candWins = candRev > existingRev;
+        const winner = candWins ? enrichedCandidate : existing;
+        const loser = candWins ? existing : enrichedCandidate;
+        candidateMap.set(enrichedCandidate.id, {
+          ...winner,
+          photoUrl: winner.photoUrl || loser.photoUrl || '',
+          signatureUrl: winner.signatureUrl || loser.signatureUrl || '',
+          syncedToGoogleSheets: Boolean(winner.syncedToGoogleSheets || loser.syncedToGoogleSheets),
+          absentStudentIds:
+            winner.absentStudentIds.length >= loser.absentStudentIds.length
+              ? winner.absentStudentIds
+              : loser.absentStudentIds,
+        });
       };
 
-      const hasRemoteAuthority = hasCloudSnapshotRef.current || hasServerDataRef.current;
+      const hasRemoteAuthority =
+        hasCloudSnapshotRef.current || hasServerDataRef.current || hasSheetDataRef.current;
       if (!hasRemoteAuthority) {
         prev.forEach(consider);
       } else {
+        if (hasSheetDataRef.current) {
+          sheetLogsRef.current.forEach(consider);
+        }
         cloudLogsRef.current.forEach(consider);
         serverLogsRef.current.forEach(consider);
+        if (!hasCloudSnapshotRef.current) {
+          prev.forEach((p) => {
+            if (p && !p.syncedToGoogleSheets) consider(p);
+          });
+        }
       }
       pendingLocalUpsertsRef.current.forEach(consider);
 
@@ -547,10 +617,10 @@ export default function App() {
     });
   };
 
-  const flushPendingLogsToFirestore = async () => {
+  const flushPendingLogsToFirestore = async (forceRetry = false) => {
     if (isFlushingPendingCloudRef.current) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (getFirestoreQuotaStatus().writeExhausted) return;
+    if (!forceRetry && getFirestoreQuotaStatus().writeExhausted) return;
     if (pendingLocalUpsertsRef.current.size === 0) return;
 
     isFlushingPendingCloudRef.current = true;
@@ -558,8 +628,8 @@ export default function App() {
       const entries = Array.from(pendingLocalUpsertsRef.current.values());
       let changed = false;
       for (const pendingLog of entries) {
-        if (getFirestoreQuotaStatus().writeExhausted) break;
-        const ok = await saveTeachingLogToFirestore(pendingLog).catch(() => false);
+        if (!forceRetry && getFirestoreQuotaStatus().writeExhausted) break;
+        const ok = await saveTeachingLogToFirestore(pendingLog, forceRetry).catch(() => false);
         if (ok) {
           fetch('/api/logs', {
             method: 'POST',
@@ -693,8 +763,21 @@ export default function App() {
         const resolvedName = resolveThaiTeacherName(user, teachersRef.current);
         setTeacherName(resolvedName);
         ensureCameraPermissionOnce();
+
+        const justSignedInInteractively =
+          lastSyncedLoginUidRef.current === user.uid &&
+          Date.now() - lastInteractiveLoginAtRef.current < 5000;
+        if (!justSignedInInteractively) {
+          lastSyncedLoginUidRef.current = user.uid;
+          void syncDatabaseOnLogin(user, {
+            accessTokenOverride: token,
+            reason: 'session-login',
+          });
+        }
       },
       () => {
+        lastSyncedLoginUidRef.current = null;
+        detachFirestoreListeners();
         setGoogleUser(null);
         setAccessToken(null);
       }
@@ -721,6 +804,7 @@ export default function App() {
     const handleOnline = () => {
       setIsOnline(true);
       triggerAutoSync();
+      flushPendingLogsToFirestore(true);
     };
 
     const handleOffline = () => {
@@ -737,11 +821,17 @@ export default function App() {
   }, [accessToken, config.spreadsheetId, logs, tombstoneVersion]);
 
   // Auto-sync function: updates/appends unsynced logs IN PLACE and deletes pending tombstones from Google Sheets
-  const triggerAutoSync = async () => {
-    if (isSyncingRef.current) return;
-    if (!navigator.onLine || !accessToken || !config.spreadsheetId) return;
+  const triggerAutoSync = async (options?: {
+    accessTokenOverride?: string | null;
+    spreadsheetIdOverride?: string;
+    sheetNameOverride?: string;
+  }): Promise<number> => {
+    if (isSyncingRef.current) return 0;
+    const effectiveToken = options?.accessTokenOverride ?? accessToken;
+    const effectiveSpreadsheetId = options?.spreadsheetIdOverride ?? configRef.current.spreadsheetId;
+    if (!navigator.onLine || !effectiveToken || !effectiveSpreadsheetId) return 0;
 
-    const unsyncedUpserts = logs.filter((l) => {
+    const unsyncedUpserts = logsRef.current.filter((l) => {
       if (l.syncedToGoogleSheets || l.isDeleted) return false;
       const errRev = sheetAuthErrorCacheRef.current.get(`upsert:${l.id}`);
       return errRev !== (l.updatedAt || l.createdAt || '');
@@ -754,7 +844,7 @@ export default function App() {
     });
 
     const totalWork = unsyncedUpserts.length + pendingDeletes.length;
-    if (totalWork === 0) return;
+    if (totalWork === 0) return 0;
 
     isSyncingRef.current = true;
     setAutoSyncState({
@@ -765,12 +855,12 @@ export default function App() {
     });
 
     let successCount = 0;
-    const sheetName = config.sheetName || 'บันทึกการสอน';
+    const sheetName = options?.sheetNameOverride || configRef.current.sheetName || 'บันทึกการสอน';
 
     // 1. Update/Append unsynced active logs (updates existing row in place -> no duplicates!)
     for (const log of unsyncedUpserts) {
       try {
-        await updateTeachingLogInSheet(accessToken, config.spreadsheetId, log, sheetName);
+        await updateTeachingLogInSheet(effectiveToken, effectiveSpreadsheetId, log, sheetName);
         const syncedLog: TeachingLog = {
           ...log,
           syncedToGoogleSheets: true,
@@ -797,8 +887,8 @@ export default function App() {
     for (const tomb of pendingDeletes) {
       try {
         const removed = await deleteTeachingLogFromSheet(
-          accessToken,
-          config.spreadsheetId,
+          effectiveToken,
+          effectiveSpreadsheetId,
           tomb.id,
           sheetName,
           { classroomName: tomb.classroomName }
@@ -851,6 +941,7 @@ export default function App() {
     }
 
     isSyncingRef.current = false;
+    return successCount;
   };
 
   // One-time Admin migration to bundled Firestore documents (students_bundle + teachers_bundle = 2 docs total)
@@ -903,70 +994,168 @@ export default function App() {
     };
   }, []);
 
-  // Real-time Cloud Synchronization via Google Cloud Firestore & Central API (mount once)
-  useEffect(() => {
-    const unsubQuota = subscribeFirestoreQuotaStatus(setFirestoreQuotaStatus);
-    testFirestoreConnection();
-    // 1. Real-time subscription to central school config & master lists in Firestore
-    const unsubConfig = subscribeSchoolConfig((cloudConfig) => {
-      if (cloudConfig) {
-        if (cloudConfig.logsClearedAt) {
-          applyClearTimestamp(cloudConfig.logsClearedAt);
-          reconcileLogsState();
+  const applyCloudConfig = (cloudConfig: Partial<AppConfig> | null) => {
+    if (!cloudConfig) return;
+    if (cloudConfig.logsClearedAt) {
+      applyClearTimestamp(cloudConfig.logsClearedAt);
+      reconcileLogsState();
+    }
+    if (cloudConfig.subjectsVersion === SUBJECTS_SCHEMA_VERSION) {
+      if (Array.isArray(cloudConfig.subjects) && cloudConfig.subjects.length > 0) {
+        setSubjects(cloudConfig.subjects);
+      }
+    } else if (isAdminRef.current && !didMigrateSubjectsToCloudRef.current) {
+      didMigrateSubjectsToCloudRef.current = true;
+      saveSchoolConfigToFirestore({
+        subjects: DEFAULT_SUBJECTS,
+        subjectsVersion: SUBJECTS_SCHEMA_VERSION,
+        dataVersion: new Date().toISOString(),
+      }).catch(() => {});
+    }
+    if (Array.isArray(cloudConfig.periods) && cloudConfig.periods.length > 0) {
+      setPeriods(cloudConfig.periods);
+    }
+    if (Array.isArray(cloudConfig.classrooms) && cloudConfig.classrooms.length > 0) {
+      setClassrooms(cloudConfig.classrooms);
+    }
+    setConfig((prev) => ({
+      ...prev,
+      spreadsheetId: cloudConfig.spreadsheetId || prev.spreadsheetId,
+      spreadsheetUrl: cloudConfig.spreadsheetUrl || prev.spreadsheetUrl,
+      sheetName: cloudConfig.sheetName || prev.sheetName,
+      schoolName: cloudConfig.schoolName || prev.schoolName,
+      subDistrict: cloudConfig.subDistrict || prev.subDistrict,
+      developerName: cloudConfig.developerName || prev.developerName,
+      approverName: cloudConfig.approverName || prev.approverName,
+      approverPosition: cloudConfig.approverPosition || prev.approverPosition,
+      academicYear: cloudConfig.academicYear || prev.academicYear,
+      currentSemester: cloudConfig.currentSemester || prev.currentSemester,
+      logsClearedAt: cloudConfig.logsClearedAt || prev.logsClearedAt,
+      subjectsVersion: cloudConfig.subjectsVersion || prev.subjectsVersion,
+      dataVersion: cloudConfig.dataVersion || prev.dataVersion,
+    }));
+  };
+
+  const applyCloudStudents = (cloudStudents: Student[]) => {
+    if (!Array.isArray(cloudStudents) || cloudStudents.length === 0) return;
+    const cleanCloud = deduplicateStudents(cloudStudents);
+    if (cleanCloud.length === 0) return;
+    skipNextStudentPostRef.current = true;
+    setStudents((prev) => {
+      if (!isAdminRef.current) return cleanCloud;
+      const cleanPrev = deduplicateStudents(prev);
+      return cleanPrev.length > 0 ? cleanPrev : cleanCloud;
+    });
+  };
+
+  const applyCloudTeachers = (cloudTeachers: Teacher[]) => {
+    if (!Array.isArray(cloudTeachers) || cloudTeachers.length === 0) return;
+    let dedupedCloud = deduplicateTeachers(cloudTeachers);
+    if (dedupedCloud.length === 0) return;
+    const missingDefault44 = DEFAULT_TEACHERS.find(
+      (dt) =>
+        dt.id === 't-44' &&
+        !dedupedCloud.some((ct) => ct.id === dt.id || (dt.email && ct.email?.toLowerCase().trim() === dt.email))
+    );
+    if (missingDefault44 && dedupedCloud.length >= DEFAULT_TEACHERS.length - 2) {
+      dedupedCloud = deduplicateTeachers([...dedupedCloud, missingDefault44]);
+    }
+    skipNextTeacherPostRef.current = true;
+    setTeachers((prev) => {
+      if (!isAdminRef.current) return dedupedCloud;
+      const cleanPrev = deduplicateTeachers(prev);
+      if (cleanPrev.length === 0) return dedupedCloud;
+      const cloudMap = new Map(dedupedCloud.map((t) => [t.id, t]));
+      const mergedPrev = cleanPrev.map((t) => {
+        const cloudT = cloudMap.get(t.id);
+        if (!t.signatureUrl && cloudT?.signatureUrl) {
+          return { ...t, signatureUrl: cloudT.signatureUrl };
         }
-        if (cloudConfig.subjectsVersion === SUBJECTS_SCHEMA_VERSION) {
-          if (Array.isArray(cloudConfig.subjects) && cloudConfig.subjects.length > 0) {
-            setSubjects(cloudConfig.subjects);
+        return t;
+      });
+      if (
+        missingDefault44 &&
+        !mergedPrev.some((t) => t.id === missingDefault44.id || t.email?.toLowerCase().trim() === missingDefault44.email)
+      ) {
+        return deduplicateTeachers([...mergedPrev, missingDefault44]);
+      }
+      return mergedPrev;
+    });
+  };
+
+  const applyServerAppData = (data: any) => {
+    if (!data) return;
+    if (data.logsClearedAt || data.config?.logsClearedAt) {
+      applyClearTimestamp(data.logsClearedAt || data.config?.logsClearedAt);
+    }
+
+    if (data.config && data.config.spreadsheetId) {
+      setConfig((prev) => ({
+        ...prev,
+        spreadsheetId: data.config.spreadsheetId || prev.spreadsheetId,
+        spreadsheetUrl: data.config.spreadsheetUrl || prev.spreadsheetUrl,
+        sheetName: data.config.sheetName || prev.sheetName,
+        schoolName: data.config.schoolName || prev.schoolName,
+        logsClearedAt: data.config.logsClearedAt || prev.logsClearedAt,
+      }));
+    }
+
+    if (Array.isArray(data.students) && data.students.length > 0) {
+      const cleanStudents = deduplicateStudents(data.students);
+      skipNextStudentPostRef.current = true;
+      setStudents((prev) => {
+        if (!isAdminRef.current) return cleanStudents.length >= DEFAULT_STUDENTS.length ? cleanStudents : DEFAULT_STUDENTS;
+        const cleanPrev = deduplicateStudents(prev);
+        return cleanPrev.length < DEFAULT_STUDENTS.length ? DEFAULT_STUDENTS : cleanPrev;
+      });
+    }
+
+    if (Array.isArray(data.teachers) && data.teachers.length > 0) {
+      const dedupedCentral = deduplicateTeachers(data.teachers);
+      skipNextTeacherPostRef.current = true;
+      setTeachers((prev) => {
+        if (!isAdminRef.current) {
+          return dedupedCentral.length >= DEFAULT_TEACHERS.length ? dedupedCentral : DEFAULT_TEACHERS;
+        }
+        const cleanPrev = deduplicateTeachers(prev);
+        if (cleanPrev.length < DEFAULT_TEACHERS.length) {
+          return DEFAULT_TEACHERS;
+        }
+        const centralMap = new Map(dedupedCentral.map((t) => [t.id, t]));
+        return cleanPrev.map((t) => {
+          const centralT = centralMap.get(t.id);
+          if (!t.signatureUrl && centralT?.signatureUrl) {
+            return { ...t, signatureUrl: centralT.signatureUrl };
           }
-        } else if (isAdminRef.current && !didMigrateSubjectsToCloudRef.current) {
-          didMigrateSubjectsToCloudRef.current = true;
-          saveSchoolConfigToFirestore({
-            subjects: DEFAULT_SUBJECTS,
-            subjectsVersion: SUBJECTS_SCHEMA_VERSION,
-            dataVersion: new Date().toISOString(),
-          }).catch(() => {});
-        }
-        if (Array.isArray(cloudConfig.periods) && cloudConfig.periods.length > 0) {
-          setPeriods(cloudConfig.periods);
-        }
-        if (Array.isArray(cloudConfig.classrooms) && cloudConfig.classrooms.length > 0) {
-          setClassrooms(cloudConfig.classrooms);
-        }
-        setConfig((prev) => ({
-          ...prev,
-          spreadsheetId: cloudConfig.spreadsheetId || prev.spreadsheetId,
-          spreadsheetUrl: cloudConfig.spreadsheetUrl || prev.spreadsheetUrl,
-          sheetName: cloudConfig.sheetName || prev.sheetName,
-          schoolName: cloudConfig.schoolName || prev.schoolName,
-          subDistrict: cloudConfig.subDistrict || prev.subDistrict,
-          developerName: cloudConfig.developerName || prev.developerName,
-          approverName: cloudConfig.approverName || prev.approverName,
-          approverPosition: cloudConfig.approverPosition || prev.approverPosition,
-          academicYear: cloudConfig.academicYear || prev.academicYear,
-          currentSemester: cloudConfig.currentSemester || prev.currentSemester,
-          logsClearedAt: cloudConfig.logsClearedAt || prev.logsClearedAt,
-          subjectsVersion: cloudConfig.subjectsVersion || prev.subjectsVersion,
-          dataVersion: cloudConfig.dataVersion || prev.dataVersion,
-        }));
-      }
-    });
-
-    // 2. Real-time subscription to central students in Firestore
-    const unsubStudents = subscribeStudents((cloudStudents) => {
-      if (Array.isArray(cloudStudents) && cloudStudents.length > 0) {
-        const cleanCloud = deduplicateStudents(cloudStudents);
-        if (cleanCloud.length === 0) return;
-        skipNextStudentPostRef.current = true;
-        setStudents((prev) => {
-          if (!isAdminRef.current) return cleanCloud;
-          const cleanPrev = deduplicateStudents(prev);
-          return cleanPrev.length > 0 ? cleanPrev : cleanCloud;
+          return t;
         });
-      }
-    });
+      });
+    }
 
-    // 3. Real-time subscription to all teaching logs & deletion tombstones across all users
-    const unsubLogs = subscribeTeachingLogs((cloudLogs, tombstones) => {
+    if (Array.isArray(data.deletedLogs) && data.deletedLogs.length > 0) {
+      ingestIncomingTombstones(data.deletedLogs);
+    }
+    if (Array.isArray(data.logs)) {
+      hasServerDataRef.current = true;
+      serverLogsRef.current = data.logs;
+      reconcileLogsState();
+    }
+  };
+
+  const detachLogsListener = () => {
+    if (logsUnsubRef.current) {
+      try {
+        logsUnsubRef.current();
+      } catch {}
+      logsUnsubRef.current = null;
+    }
+    activeLogScopeKeyRef.current = '';
+  };
+
+  const attachScopedLogsListener = (scope: FirestoreLogScope) => {
+    detachLogsListener();
+    activeLogScopeKeyRef.current = JSON.stringify(scope);
+    logsUnsubRef.current = subscribeTeachingLogs((cloudLogs, tombstones) => {
       hasCloudSnapshotRef.current = true;
       cloudLogsRef.current = Array.isArray(cloudLogs) ? cloudLogs : [];
       if (tombstones && tombstones.length > 0) {
@@ -974,44 +1163,211 @@ export default function App() {
       }
       reconcileLogsState();
       flushPendingLogsToFirestore();
-    });
+    }, scope);
+  };
 
-    // 4. Real-time subscription to teachers from admin roster in Firestore
-    const unsubTeachers = subscribeTeachers((cloudTeachers) => {
-      if (Array.isArray(cloudTeachers) && cloudTeachers.length > 0) {
-        let dedupedCloud = deduplicateTeachers(cloudTeachers);
-        if (dedupedCloud.length === 0) return;
-        const missingDefault44 = DEFAULT_TEACHERS.find(
-          (dt) =>
-            dt.id === 't-44' &&
-            !dedupedCloud.some((ct) => ct.id === dt.id || (dt.email && ct.email?.toLowerCase().trim() === dt.email))
-        );
-        if (missingDefault44 && dedupedCloud.length >= DEFAULT_TEACHERS.length - 2) {
-          dedupedCloud = deduplicateTeachers([...dedupedCloud, missingDefault44]);
-        }
-        skipNextTeacherPostRef.current = true;
-        setTeachers((prev) => {
-          if (!isAdminRef.current) return dedupedCloud;
-          const cleanPrev = deduplicateTeachers(prev);
-          if (cleanPrev.length === 0) return dedupedCloud;
-          const cloudMap = new Map(dedupedCloud.map((t) => [t.id, t]));
-          const mergedPrev = cleanPrev.map((t) => {
-            const cloudT = cloudMap.get(t.id);
-            if (!t.signatureUrl && cloudT?.signatureUrl) {
-              return { ...t, signatureUrl: cloudT.signatureUrl };
-            }
-            return t;
-          });
-          if (
-            missingDefault44 &&
-            !mergedPrev.some((t) => t.id === missingDefault44.id || t.email?.toLowerCase().trim() === missingDefault44.email)
-          ) {
-            return deduplicateTeachers([...mergedPrev, missingDefault44]);
-          }
-          return mergedPrev;
-        });
-      }
+  const detachFirestoreListeners = () => {
+    detachLogsListener();
+    cloudUnsubsRef.current.forEach((unsub) => {
+      try {
+        unsub();
+      } catch {}
     });
+    cloudUnsubsRef.current = [];
+    listenersAttachedRef.current = false;
+  };
+
+  const attachFirestoreListeners = (forceReattach = false) => {
+    if (!forceReattach && listenersAttachedRef.current) return;
+    detachFirestoreListeners();
+    listenersAttachedRef.current = true;
+
+    testFirestoreConnection();
+    const unsubConfig = subscribeSchoolConfig(applyCloudConfig);
+    const unsubStudents = subscribeStudents(applyCloudStudents);
+    const unsubTeachers = subscribeTeachers(applyCloudTeachers);
+    cloudUnsubsRef.current = [unsubConfig, unsubStudents, unsubTeachers];
+    attachScopedLogsListener(firestoreLogScopeRef.current);
+  };
+
+  // Re-scope only teachingLogs listener cleanly if role/homeroomClassroomId resolves after auth
+  useEffect(() => {
+    if (!googleUser || !listenersAttachedRef.current) return;
+    const nextKey = JSON.stringify(firestoreLogScope);
+    if (nextKey !== activeLogScopeKeyRef.current) {
+      attachScopedLogsListener(firestoreLogScope);
+    }
+  }, [googleUser, firestoreLogScope]);
+
+  const pullLogsFromGoogleSheet = async (
+    tokenOverride?: string | null,
+    options?: { silent?: boolean }
+  ): Promise<number> => {
+    if (isPullingSheetRef.current) return 0;
+    const effectiveToken = tokenOverride ?? accessToken;
+    const effectiveSpreadsheetId = configRef.current.spreadsheetId;
+    if (!effectiveToken || !effectiveSpreadsheetId || !navigator.onLine) return 0;
+
+    isPullingSheetRef.current = true;
+    try {
+      const sheetLogs = await fetchTeachingLogsFromSheet(
+        effectiveToken,
+        effectiveSpreadsheetId,
+        configRef.current.sheetName || 'บันทึกการสอน',
+        {
+          classrooms,
+          periods,
+          students,
+        }
+      );
+      hasSheetDataRef.current = true;
+      sheetLogsRef.current = sheetLogs;
+      reconcileLogsState();
+      return sheetLogs.length;
+    } catch (err) {
+      if (!options?.silent) {
+        console.warn('Pull logs from Google Sheet failed:', err);
+      }
+      return 0;
+    } finally {
+      isPullingSheetRef.current = false;
+    }
+  };
+
+  // Free fallback: automatically pull logs from Google Sheet whenever Firestore hits read quota limit
+  useEffect(() => {
+    if (!googleUser || !accessToken || !config.spreadsheetId || !isOnline) return;
+    if (!firestoreQuotaStatus.readExhausted) return;
+
+    void pullLogsFromGoogleSheet(accessToken, { silent: true });
+    if (!isAdmin && !isHomeroomTeacher) return;
+
+    const timer = setInterval(() => {
+      if (navigator.onLine) {
+        void pullLogsFromGoogleSheet(accessToken, { silent: true });
+      }
+    }, 60000);
+    return () => clearInterval(timer);
+  }, [googleUser, accessToken, config.spreadsheetId, isOnline, firestoreQuotaStatus.readExhausted, isAdmin, isHomeroomTeacher]);
+
+  // Automatic database sync triggered on every login (interactive sign-in or restored auth session)
+  // Uses Firestore persistentLocalCache + scoped listeners + free Google Sheet sync to avoid burning Read Units.
+  const syncDatabaseOnLogin = async (
+    user: any,
+    options: { accessTokenOverride?: string | null; reason: 'interactive-login' | 'session-login' }
+  ) => {
+    if (!user) return;
+    if (isLoginSyncRunningRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    const isInteractive = options.reason === 'interactive-login';
+    const userIsAdmin = (user.email || '').toLowerCase().trim() === ADMIN_EMAIL;
+
+    isLoginSyncRunningRef.current = true;
+    if (loginSyncBannerTimerRef.current) {
+      clearTimeout(loginSyncBannerTimerRef.current);
+      loginSyncBannerTimerRef.current = null;
+    }
+
+    if (isInteractive) {
+      setAutoSyncState({
+        isSyncing: true,
+        pendingCount: 0,
+        syncedCount: 0,
+        message: 'กำลังซิงค์ข้อมูลกับฐานข้อมูลอัตโนมัติ...',
+      });
+    }
+
+    // Attach role-scoped Firestore listeners once authenticated
+    const shouldReattach = !listenersAttachedRef.current || (isInteractive && Boolean(getFirestoreQuotaStatus().readExhausted));
+    attachFirestoreListeners(shouldReattach);
+
+    try {
+      // Pull backup snapshot from central Express server (0 Firestore Read Units)
+      try {
+        const serverRes = await fetch('/api/app-data', { cache: 'no-store' });
+        if (serverRes.ok) {
+          const serverData = await serverRes.json();
+          if (serverData) applyServerAppData(serverData);
+        }
+      } catch {
+        // Offline / static host without /api/app-data
+      }
+
+      // Flush any locally saved offline/pending logs up to Firestore & central server on login
+      await flushPendingLogsToFirestore(true);
+
+      // Refresh Thai teacher name using the latest synced roster
+      const latestName = resolveThaiTeacherName(user, teachersRef.current);
+      if (latestName) {
+        setTeacherName(latestName);
+      }
+
+      // Ensure bundled rosters exist if Admin logs in (2 reads max, 0 legacy collection scans)
+      if (userIsAdmin) {
+        const BUNDLE_MIGRATED_KEY = 'teacher_app_bundled_rosters_migrated_v1';
+        if (localStorage.getItem(BUNDLE_MIGRATED_KEY) !== 'true') {
+          ensureBundledRostersMigrated(DEFAULT_STUDENTS, teachersRef.current, ADMIN_EMAIL)
+            .then(() => {
+              if (!getFirestoreQuotaStatus().exhausted) {
+                localStorage.setItem(BUNDLE_MIGRATED_KEY, 'true');
+              }
+            })
+            .catch(() => {});
+        }
+      }
+
+      // Sync any unsynced logs/deletes with Google Sheet AND pull latest logs from Google Sheet for free!
+      let sheetSyncedCount = 0;
+      let sheetPulledCount = 0;
+      const effectiveToken = options.accessTokenOverride ?? accessToken;
+      if (effectiveToken && configRef.current.spreadsheetId) {
+        sheetSyncedCount = await triggerAutoSync({
+          accessTokenOverride: effectiveToken,
+          spreadsheetIdOverride: configRef.current.spreadsheetId,
+          sheetNameOverride: configRef.current.sheetName,
+        });
+        if (getFirestoreQuotaStatus().readExhausted || userIsAdmin || isInteractive) {
+          sheetPulledCount = await pullLogsFromGoogleSheet(effectiveToken, { silent: true });
+        }
+      }
+
+      if (isInteractive && !isSyncingRef.current && sheetSyncedCount === 0) {
+        const readOk = !getFirestoreQuotaStatus().readExhausted;
+        const msg = readOk
+          ? 'ซิงค์ข้อมูลกับฐานข้อมูลอัตโนมัติเรียบร้อยแล้ว'
+          : sheetPulledCount > 0 || hasSheetDataRef.current
+          ? `ดึงข้อมูลจาก Google Sheet ฟรีสำเร็จ (${sheetPulledCount} รายการ)`
+          : hasServerDataRef.current
+          ? 'ซิงค์ข้อมูลล่าสุดจากเซิร์ฟเวอร์สำรองเรียบร้อยแล้ว'
+          : null;
+        if (msg) {
+          setAutoSyncState({
+            isSyncing: false,
+            pendingCount: 0,
+            syncedCount: 0,
+            message: msg,
+          });
+          loginSyncBannerTimerRef.current = setTimeout(() => {
+            setAutoSyncState((prev) => (prev.isSyncing ? prev : { ...prev, message: null }));
+          }, 3500);
+        } else {
+          setAutoSyncState((prev) => (prev.isSyncing ? { ...prev, isSyncing: false, message: null } : prev));
+        }
+      }
+    } catch (err) {
+      console.warn('Auto database sync on login encountered a warning:', err);
+      if (isInteractive) {
+        setAutoSyncState((prev) => (prev.isSyncing ? { ...prev, isSyncing: false, message: null } : prev));
+      }
+    } finally {
+      isLoginSyncRunningRef.current = false;
+    }
+  };
+
+  // Real-time Quota Subscription & Secondary API polling fallback (Firestore listeners wait for authentication)
+  useEffect(() => {
+    const unsubQuota = subscribeFirestoreQuotaStatus(setFirestoreQuotaStatus);
 
     // Secondary API polling fallback with ETag 304 support (transfers 0 bytes when unchanged)
     let isMounted = true;
@@ -1027,62 +1383,7 @@ export default function App() {
         if (etag) lastServerEtagRef.current = etag;
         const data = await res.json();
         if (!isMounted) return;
-
-        if (data.logsClearedAt || data.config?.logsClearedAt) {
-          applyClearTimestamp(data.logsClearedAt || data.config?.logsClearedAt);
-        }
-
-        if (data.config && data.config.spreadsheetId) {
-          setConfig((prev) => ({
-            ...prev,
-            spreadsheetId: data.config.spreadsheetId || prev.spreadsheetId,
-            spreadsheetUrl: data.config.spreadsheetUrl || prev.spreadsheetUrl,
-            sheetName: data.config.sheetName || prev.sheetName,
-            schoolName: data.config.schoolName || prev.schoolName,
-            logsClearedAt: data.config.logsClearedAt || prev.logsClearedAt,
-          }));
-        }
-
-        if (Array.isArray(data.students) && data.students.length > 0) {
-          const cleanStudents = deduplicateStudents(data.students);
-          skipNextStudentPostRef.current = true;
-          setStudents((prev) => {
-            if (!isAdminRef.current) return cleanStudents.length >= DEFAULT_STUDENTS.length ? cleanStudents : DEFAULT_STUDENTS;
-            const cleanPrev = deduplicateStudents(prev);
-            return cleanPrev.length < DEFAULT_STUDENTS.length ? DEFAULT_STUDENTS : cleanPrev;
-          });
-        }
-
-        if (Array.isArray(data.teachers) && data.teachers.length > 0) {
-          const dedupedCentral = deduplicateTeachers(data.teachers);
-          skipNextTeacherPostRef.current = true;
-          setTeachers((prev) => {
-            if (!isAdminRef.current) {
-              return dedupedCentral.length >= DEFAULT_TEACHERS.length ? dedupedCentral : DEFAULT_TEACHERS;
-            }
-            const cleanPrev = deduplicateTeachers(prev);
-            if (cleanPrev.length < DEFAULT_TEACHERS.length) {
-              return DEFAULT_TEACHERS;
-            }
-            const centralMap = new Map(dedupedCentral.map((t) => [t.id, t]));
-            return cleanPrev.map((t) => {
-              const centralT = centralMap.get(t.id);
-              if (!t.signatureUrl && centralT?.signatureUrl) {
-                return { ...t, signatureUrl: centralT.signatureUrl };
-              }
-              return t;
-            });
-          });
-        }
-
-        if (Array.isArray(data.deletedLogs) && data.deletedLogs.length > 0) {
-          ingestIncomingTombstones(data.deletedLogs);
-        }
-        if (Array.isArray(data.logs)) {
-          hasServerDataRef.current = true;
-          serverLogsRef.current = data.logs;
-          reconcileLogsState();
-        }
+        applyServerAppData(data);
       } catch (err) {
         // Fallback to local storage gracefully if offline
       }
@@ -1095,19 +1396,15 @@ export default function App() {
       isMounted = false;
       clearInterval(interval);
       unsubQuota();
-      unsubConfig();
-      unsubStudents();
-      unsubLogs();
-      unsubTeachers();
+      detachFirestoreListeners();
     };
   }, []);
 
   // Dedicated manual sync for teachers to pull latest student roster from admin (lukmarn.doloh@bangmaruad.ac.th)
-  // Dedicated manual sync for teachers to pull latest student roster from admin (lukmarn.doloh@bangmaruad.ac.th)
   const handleSyncStudentsFromAdmin = async (): Promise<{ success: boolean; count: number; message: string }> => {
     try {
       // 1. Try Firestore first
-      const firestoreStudents = deduplicateStudents(await fetchStudentsFromFirestore());
+      const firestoreStudents = deduplicateStudents(await fetchStudentsFromFirestore(true));
       if (firestoreStudents.length >= DEFAULT_STUDENTS.length) {
         setStudents(firestoreStudents);
         localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(firestoreStudents));
@@ -1175,12 +1472,18 @@ export default function App() {
         forceSelectAccount: !googleUser && !getRememberedAuthUser(),
       });
       if (res) {
+        lastInteractiveLoginAtRef.current = Date.now();
+        lastSyncedLoginUidRef.current = res.user.uid;
         setGoogleUser(res.user);
         setAccessToken(res.accessToken);
         setAuthErrorMessage(null);
         const resolvedName = resolveThaiTeacherName(res.user, teachersRef.current);
         setTeacherName(resolvedName);
         ensureCameraPermissionOnce();
+        void syncDatabaseOnLogin(res.user, {
+          accessTokenOverride: res.accessToken,
+          reason: 'interactive-login',
+        });
       }
     } catch (err: any) {
       if (
@@ -1199,17 +1502,27 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    lastSyncedLoginUidRef.current = null;
+    detachFirestoreListeners();
     await fbLogout();
     setGoogleUser(null);
     setAccessToken(null);
     setCurrentTab('form');
   };
 
-  // Manual refresh for latest teaching logs & deletion tombstones from both Firestore and central server
+  // Manual refresh for latest teaching logs & deletion tombstones from Firestore, Google Sheet (100% free), and server
   const handleRefreshLogs = async () => {
-    const [cloudResult, serverResult] = await Promise.allSettled([
-      fetchTeachingLogsAndTombstonesFromFirestore(),
+    const [cloudResult, serverResult, sheetResult] = await Promise.allSettled([
+      fetchTeachingLogsAndTombstonesFromFirestore(firestoreLogScopeRef.current),
       fetch('/api/app-data').then((r) => (r.ok ? r.json() : null)),
+      accessToken && configRef.current.spreadsheetId
+        ? fetchTeachingLogsFromSheet(
+            accessToken,
+            configRef.current.spreadsheetId,
+            configRef.current.sheetName || 'บันทึกการสอน',
+            { classrooms, periods, students }
+          )
+        : Promise.resolve(null),
     ]);
 
     if (cloudResult.status === 'fulfilled' && cloudResult.value) {
@@ -1218,16 +1531,11 @@ export default function App() {
       ingestIncomingTombstones(cloudResult.value.tombstones);
     }
     if (serverResult.status === 'fulfilled' && serverResult.value) {
-      if (serverResult.value.logsClearedAt || serverResult.value.config?.logsClearedAt) {
-        applyClearTimestamp(serverResult.value.logsClearedAt || serverResult.value.config?.logsClearedAt);
-      }
-      if (Array.isArray(serverResult.value.deletedLogs)) {
-        ingestIncomingTombstones(serverResult.value.deletedLogs);
-      }
-      if (Array.isArray(serverResult.value.logs)) {
-        hasServerDataRef.current = true;
-        serverLogsRef.current = serverResult.value.logs;
-      }
+      applyServerAppData(serverResult.value);
+    }
+    if (sheetResult.status === 'fulfilled' && Array.isArray(sheetResult.value)) {
+      hasSheetDataRef.current = true;
+      sheetLogsRef.current = sheetResult.value;
     }
 
     reconcileLogsState();
@@ -1562,7 +1870,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* FIRESTORE QUOTA EXCEEDED WARNING BANNER (Admin only) */}
+      {/* FREE GOOGLE SHEET FALLBACK / FIRESTORE QUOTA BANNER (Admin only) */}
       {isAdmin && firestoreQuotaStatus.exhausted && (
         <div className="bg-amber-50 border-b border-amber-300 text-amber-950 text-xs px-3 py-2.5">
           <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1570,23 +1878,46 @@ export default function App() {
               <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
               <div className="leading-snug">
                 <span className="font-bold">
-                  ฐานข้อมูล Firestore ถึงขีดจำกัดการอ่านฟรีรายวัน (Quota exceeded) ชั่วคราว
+                  ทำงานในโหมดประหยัด / ดึงข้อมูลจาก Google Sheet ฟรี (โควตาอ่านฟรี Firestore รายวันครบชั่วคราว)
                 </span>
                 <span className="block text-[11px] text-amber-800">
-                  โควตาฟรีจะรีเซ็ตในวันถัดไป • ขณะนี้หน้าแดชบอร์ดจึงยังไม่แสดงรายการล่าสุดจากคลาวด์ชั่วคราว (ข้อมูลที่บันทึกไว้ไม่สูญหาย และสามารถดูใน Google Sheet ได้)
+                  {accessToken && config.spreadsheetId
+                    ? 'ครูยังบันทึกได้ฟรีตามปกติ • ระบบกำลังดึงข้อมูลล่าสุดจาก Google Sheet มาแสดงบนแดชบอร์ดให้อัตโนมัติฟรี 100% (Firestore จะรีเซ็ตโควตาฟรีใหม่ในวันถัดไป)'
+                    : 'ครูยังบันทึกข้อมูลได้ตามปกติ • กรุณากด "เชื่อม Google Sheet เพื่อดูข้อมูลฟรี" เพื่อดึงรายการล่าสุดทั้งหมดจาก Google Sheet มาแสดงบนแดชบอร์ดฟรี'}
                 </span>
               </div>
             </div>
-            <div className="flex items-center gap-2 flex-shrink-0">
-              <a
-                href="https://console.firebase.google.com/project/gen-lang-client-0148979283/firestore/databases/ai-studio-7b62faff-8f44-41f1-9153-34b26fd75ff5/data?openUpgradeDialog=true"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[11px] transition"
+            <div className="flex items-center flex-wrap gap-2 flex-shrink-0">
+              {!accessToken && config.spreadsheetId ? (
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  disabled={isSigningIn}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-[11px] transition cursor-pointer disabled:opacity-60"
+                >
+                  <CloudUpload className="w-3 h-3" />
+                  <span>เชื่อม Google Sheet เพื่อดูข้อมูลฟรี</span>
+                </button>
+              ) : accessToken && config.spreadsheetId ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshLogs()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-[11px] transition cursor-pointer"
+                >
+                  <CloudUpload className="w-3 h-3" />
+                  <span>ดึงข้อมูลจาก Google Sheet ฟรี</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  attachFirestoreListeners(true);
+                  void handleRefreshLogs();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-amber-100 text-amber-800 border border-amber-300 font-bold rounded-lg text-[11px] transition cursor-pointer"
               >
-                <span>จัดการโควตา Firebase</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
+                <span>ลองเชื่อมต่อใหม่</span>
+              </button>
             </div>
           </div>
         </div>
@@ -1680,6 +2011,7 @@ export default function App() {
               onUpdateLog={handleUpdateLog}
               onDeleteLog={handleDeleteLog}
               onRefreshLogs={handleRefreshLogs}
+              onGoogleSignIn={handleGoogleSignIn}
               firestoreQuotaExhausted={firestoreQuotaStatus.exhausted}
             />
           )}

@@ -101,8 +101,32 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
 
     const canvas = canvasRef.current;
     if (canvas && hasContent) {
-      const dataUrl = canvas.toDataURL('image/png');
-      onSave(dataUrl);
+      // Export compact 340x114 signature (~4-8 KB vs 40-80 KB at high mobile DPR)
+      const exportWidth = 340;
+      const exportHeight = 114;
+      const exportCanvas = document.createElement('canvas');
+      exportCanvas.width = exportWidth;
+      exportCanvas.height = exportHeight;
+      const exportCtx = exportCanvas.getContext('2d');
+      if (exportCtx) {
+        exportCtx.drawImage(canvas, 0, 0, exportWidth, exportHeight);
+        let dataUrl = exportCanvas.toDataURL('image/png');
+        if (dataUrl.length > 35000) {
+          const jpgCanvas = document.createElement('canvas');
+          jpgCanvas.width = exportWidth;
+          jpgCanvas.height = exportHeight;
+          const jpgCtx = jpgCanvas.getContext('2d');
+          if (jpgCtx) {
+            jpgCtx.fillStyle = '#ffffff';
+            jpgCtx.fillRect(0, 0, exportWidth, exportHeight);
+            jpgCtx.drawImage(exportCanvas, 0, 0);
+            dataUrl = jpgCanvas.toDataURL('image/jpeg', 0.68);
+          }
+        }
+        onSave(dataUrl);
+      } else {
+        onSave(canvas.toDataURL('image/png'));
+      }
     }
   };
 

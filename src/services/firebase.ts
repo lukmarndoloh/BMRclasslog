@@ -9,12 +9,34 @@ import {
   browserLocalPersistence,
   User,
 } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 export const auth = getAuth(app);
-export const db = getFirestore(app, (firebaseConfig as any).firestoreDatabaseId || '(default)');
+const firestoreDatabaseId = (firebaseConfig as any).firestoreDatabaseId || '(default)';
+
+let dbInstance: Firestore;
+try {
+  dbInstance = initializeFirestore(
+    app,
+    {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    },
+    firestoreDatabaseId
+  );
+} catch {
+  dbInstance = getFirestore(app, firestoreDatabaseId);
+}
+export const db = dbInstance;
 
 // Ensure Firebase Auth session persists across closing & reopening the browser
 setPersistence(auth, browserLocalPersistence).catch((err) => {

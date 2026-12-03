@@ -55,7 +55,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
 
     ctx.drawImage(imageSource, 0, 0, width, height);
 
-    // Add professional semi-transparent watermark badge at bottom
+    // Add crisp semi-transparent watermark badge at bottom
     const now = new Date();
     const dateStr = now.toLocaleDateString('th-TH', {
       year: 'numeric',
@@ -67,16 +67,21 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
       ? `📷 บันทึกการสอนจริง: ${watermarkText} | ${dateStr} ${timeStr}`
       : `📷 ยืนยันการสอนจริง: ${dateStr} ${timeStr}`;
 
-    const badgeHeight = Math.max(36, Math.floor(height * 0.08));
+    const badgeHeight = Math.max(26, Math.floor(height * 0.09));
     ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
     ctx.fillRect(0, height - badgeHeight, width, badgeHeight);
 
     ctx.fillStyle = '#ffffff';
-    ctx.font = `bold ${Math.max(14, Math.floor(badgeHeight * 0.4))}px sans-serif`;
+    ctx.font = `bold ${Math.max(10, Math.floor(badgeHeight * 0.42))}px sans-serif`;
     ctx.textBaseline = 'middle';
-    ctx.fillText(fullText, 16, height - badgeHeight / 2);
+    ctx.fillText(fullText, 10, height - badgeHeight / 2);
 
-    const stampedDataUrl = canvas.toDataURL('image/jpeg', 0.72);
+    // Adaptive JPEG compression (keeps payload ~15-28 KB & safely under Google Sheets 50k cell limit)
+    let stampedDataUrl = canvas.toDataURL('image/jpeg', 0.5);
+    for (const quality of [0.42, 0.34, 0.28]) {
+      if (stampedDataUrl.length <= 42000) break;
+      stampedDataUrl = canvas.toDataURL('image/jpeg', quality);
+    }
     onCapture(stampedDataUrl);
   };
 
@@ -94,8 +99,8 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
     reader.onload = (event) => {
       const img = new Image();
       img.onload = () => {
-        // Resize if too large so document stays well under Firestore 1MB limit
-        const maxDimension = 960;
+        // Compact 480px resize (~15-28KB) minimizes Firestore quota units and fits Google Sheet backup cells
+        const maxDimension = 480;
         let width = img.width;
         let height = img.height;
         if (width > maxDimension || height > maxDimension) {

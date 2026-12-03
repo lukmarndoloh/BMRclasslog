@@ -1,5 +1,13 @@
-import { TeachingLog } from '../types';
-import { DEFAULT_CLASSROOMS } from '../data/initialData';
+import { TeachingLog, Classroom, Period, Student } from '../types';
+import { DEFAULT_CLASSROOMS, DEFAULT_PERIODS } from '../data/initialData';
+
+export const MEDIA_SHEET_NAME = 'สื่อหลักฐาน';
+export const MEDIA_SHEET_HEADERS = [
+  'รหัสบันทึก (Log ID)',
+  'รูปถ่ายบรรยากาศ (Photo Data)',
+  'ลายเซ็นครู (Signature Data)',
+  'อัปเดตล่าสุด (Updated At)',
+];
 
 export const SHEET_HEADERS = [
   'วันที่สอน (Date)',
@@ -428,6 +436,225 @@ async function upsertSingleLogInTab(
   await appendRowsToSingleTab(accessToken, spreadsheetId, tabName, [rowValues]);
 }
 
+const MAX_SHEET_CELL_CHARS = 46000;
+
+async function fitImageForSheetCell(
+  dataUrl?: string,
+  maxChars = MAX_SHEET_CELL_CHARS,
+  isSignature = false
+): Promise<string> {
+  if (!dataUrl || typeof dataUrl !== 'string') return '';
+  if (!dataUrl.startsWith('data:image/')) {
+    return dataUrl.length <= maxChars ? dataUrl : '';
+  }
+  if (dataUrl.length <= maxChars) return dataUrl;
+
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return '';
+  }
+
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = isSignature ? 300 : 400;
+        let width = img.width || maxDim;
+        let height = img.height || maxDim;
+        if (width > maxDim || height > maxDim) {
+          if (width > height) {
+            height = Math.max(1, Math.round((height * maxDim) / width));
+            width = maxDim;
+          } else {
+            width = Math.max(1, Math.round((width * maxDim) / height));
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve('');
+          return;
+        }
+        if (isSignature) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        for (const q of [0.55, 0.42, 0.32, 0.24]) {
+          const out = canvas.toDataURL('image/jpeg', q);
+          if (out.length <= maxChars) {
+            resolve(out);
+            return;
+          }
+        }
+        resolve('');
+      } catch {
+        resolve('');
+      }
+    };
+    img.onerror = () => resolve('');
+    img.src = dataUrl;
+  });
+}
+
+async function ensureMediaSheetTab(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<Map<string, number>> {
+  let tabs = await fetchSpreadsheetTabs(accessToken, spreadsheetId);
+  if (tabs.has(MEDIA_SHEET_NAME)) return tabs;
+
+  tabs = await fetchSpreadsheetTabs(accessToken, spreadsheetId, true);
+  if (tabs.has(MEDIA_SHEET_NAME)) return tabs;
+
+  const addRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [
+          {
+            addSheet: {
+              properties: {
+                title: MEDIA_SHEET_NAME,
+                hidden: true,
+                gridProperties: {
+                  frozenRowCount: 1,
+                },
+              },
+            },
+          },
+        ],
+      }),
+    }
+  );
+
+  if (addRes.ok) {
+    await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${buildSheetRange(
+        MEDIA_SHEET_NAME,
+        'A1:D1'
+      )}?valueInputOption=RAW`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ values: [MEDIA_SHEET_HEADERS] }),
+      }
+    ).catch(() => {});
+  }
+
+  return fetchSpreadsheetTabs(accessToken, spreadsheetId, true);
+}
+
+async function upsertMediaRowsInSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  logs: TeachingLog[]
+): Promise<void> {
+  const logsWithMedia = logs.filter((l) => l && l.id && !l.isDeleted && (l.photoUrl || l.signatureUrl));
+  if (logsWithMedia.length === 0) return;
+
+  try {
+    await ensureMediaSheetTab(accessToken, spreadsheetId);
+    const colARes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${buildSheetRange(
+        MEDIA_SHEET_NAME,
+        'A:A'
+      )}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    if (!colARes.ok) return;
+
+    const colAData = await colARes.json();
+    const rows = (colAData.values as string[][]) || [];
+    const rowById = new Map<string, number>();
+    for (let i = 1; i < rows.length; i++) {
+      const id = String(rows[i]?.[0] || '').trim();
+      if (id && !rowById.has(id)) {
+        rowById.set(id, i + 1);
+      }
+    }
+
+    const batchUpdates: Array<{ range: string; values: string[][] }> = [];
+    const appendRows: string[][] = [];
+
+    for (const log of logsWithMedia) {
+      const targetId = String(log.id).trim();
+      const [compactPhoto, compactSignature] = await Promise.all([
+        fitImageForSheetCell(log.photoUrl, MAX_SHEET_CELL_CHARS, false),
+        fitImageForSheetCell(log.signatureUrl, MAX_SHEET_CELL_CHARS, true),
+      ]);
+      if (!compactPhoto && !compactSignature) continue;
+
+      const mediaRow = [
+        targetId,
+        compactPhoto,
+        compactSignature,
+        log.updatedAt || log.createdAt || new Date().toISOString(),
+      ];
+      const existingRow = rowById.get(targetId);
+      if (existingRow) {
+        batchUpdates.push({
+          range: `${formatA1SheetPrefix(MEDIA_SHEET_NAME)}!A${existingRow}:D${existingRow}`,
+          values: [mediaRow],
+        });
+      } else {
+        appendRows.push(mediaRow);
+      }
+    }
+
+    if (batchUpdates.length > 0) {
+      const CHUNK_SIZE = 100;
+      for (let i = 0; i < batchUpdates.length; i += CHUNK_SIZE) {
+        await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              valueInputOption: 'RAW',
+              data: batchUpdates.slice(i, i + CHUNK_SIZE),
+            }),
+          }
+        );
+      }
+    }
+
+    if (appendRows.length > 0) {
+      await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${buildSheetRange(
+          MEDIA_SHEET_NAME,
+          'A:D'
+        )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ values: appendRows }),
+        }
+      );
+    }
+  } catch (err) {
+    console.warn('Best-effort media backup to Google Sheet skipped:', err);
+  }
+}
+
 /**
  * Append teaching log to BOTH summary sheet ('บันทึกการสอน') and classroom-specific sheet (e.g. 'ป.1/1').
  */
@@ -445,9 +672,10 @@ export async function appendTeachingLogToSheet(
   await ensureSheetTabsExist(accessToken, spreadsheetId, targetTabs);
   const rowValues = formatTeachingLogRow(log);
 
-  await Promise.all(
-    targetTabs.map((tabName) => appendRowsToSingleTab(accessToken, spreadsheetId, tabName, [rowValues]))
-  );
+  await Promise.all([
+    ...targetTabs.map((tabName) => appendRowsToSingleTab(accessToken, spreadsheetId, tabName, [rowValues])),
+    upsertMediaRowsInSheet(accessToken, spreadsheetId, [log]),
+  ]);
 
   return true;
 }
@@ -470,11 +698,12 @@ export async function updateTeachingLogInSheet(
 
   const tabsMap = await ensureSheetTabsExist(accessToken, spreadsheetId, targetTabs);
 
-  await Promise.all(
-    targetTabs.map((tabName) =>
+  await Promise.all([
+    ...targetTabs.map((tabName) =>
       upsertSingleLogInTab(accessToken, spreadsheetId, tabName, log, tabsMap.get(tabName))
-    )
-  );
+    ),
+    upsertMediaRowsInSheet(accessToken, spreadsheetId, [log]),
+  ]);
 
   // If the teacher edited a log and reassigned its classroom, remove old copy from previous classroom tab
   const prevClassroom = (options?.previousClassroomName || '').trim();
@@ -603,6 +832,36 @@ export async function deleteTeachingLogFromSheet(
   }
 
   await deleteLogIdFromTabs(accessToken, spreadsheetId, targetId, tabsToCheck, tabsMap);
+
+  // Also remove media backup row (stored in column A of MEDIA_SHEET_NAME)
+  const mediaSheetId = tabsMap.get(MEDIA_SHEET_NAME);
+  if (mediaSheetId !== undefined) {
+    try {
+      const colARes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${buildSheetRange(
+          MEDIA_SHEET_NAME,
+          'A:A'
+        )}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (colARes.ok) {
+        const colAData = await colARes.json();
+        const rows = (colAData.values as string[][]) || [];
+        const indices: number[] = [];
+        for (let i = 1; i < rows.length; i++) {
+          if (String(rows[i]?.[0] || '').trim() === targetId) {
+            indices.push(i + 1);
+          }
+        }
+        if (indices.length > 0) {
+          await deleteSheetRowsByIndices(accessToken, spreadsheetId, mediaSheetId, indices);
+        }
+      }
+    } catch (err) {
+      console.warn('Best-effort media row delete warning:', err);
+    }
+  }
+
   return true;
 }
 
@@ -618,7 +877,11 @@ export async function clearTeachingLogsInSheet(
   const tabsMap = await fetchSpreadsheetTabs(accessToken, spreadsheetId, true);
   const classroomSet = new Set(classroomNames);
   const tabsToClear = Array.from(tabsMap.keys()).filter(
-    (title) => title === summarySheetName || classroomSet.has(title) || /^(ป\.|ม\.)/.test(title)
+    (title) =>
+      title === summarySheetName ||
+      title === MEDIA_SHEET_NAME ||
+      classroomSet.has(title) ||
+      /^(ป\.|ม\.)/.test(title)
   );
 
   if (tabsToClear.length === 0) return true;
@@ -795,11 +1058,202 @@ export async function distributeLogsAcrossClassroomSheets(
     }
   }
 
+  // Also sync compact photos/signatures into hidden MEDIA_SHEET_NAME tab (best-effort)
+  await upsertMediaRowsInSheet(accessToken, spreadsheetId, chronologicalLogs);
+
   return {
     tabsTotal: allTargetTabs.length,
     appendedCount,
     updatedCount,
   };
+}
+
+function normalizeSheetDate(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(s)) {
+    const [yStr, mStr, dStr] = s.split('-');
+    let y = Number(yStr);
+    if (y > 2400) y -= 543;
+    return `${y}-${mStr.padStart(2, '0')}-${dStr.padStart(2, '0')}`;
+  }
+  const slashMatch = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (slashMatch) {
+    const first = Number(slashMatch[1]);
+    const second = Number(slashMatch[2]);
+    let y = Number(slashMatch[3]);
+    if (y > 2400) y -= 543;
+    const month = second > 12 ? first : second;
+    const day = second > 12 ? second : first;
+    return `${y}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+  return s;
+}
+
+function normalizeSheetTime(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '08:00';
+  const m = s.match(/^(\d{1,2}):(\d{2})/);
+  if (m) {
+    return `${m[1].padStart(2, '0')}:${m[2]}`;
+  }
+  return s;
+}
+
+/**
+ * Fetch all teaching logs directly from the school's Google Sheet (100% free fallback/sync).
+ * Reads summary sheet A2:Q and joins hidden media backup tab ('สื่อหลักฐาน') in a single batchGet call.
+ */
+export async function fetchTeachingLogsFromSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  summarySheetName = 'บันทึกการสอน',
+  lookups?: {
+    classrooms?: Classroom[];
+    periods?: Period[];
+    students?: Student[];
+  }
+): Promise<TeachingLog[]> {
+  if (!accessToken || !spreadsheetId) return [];
+
+  const tabsMap = await fetchSpreadsheetTabs(accessToken, spreadsheetId);
+  if (!tabsMap.has(summarySheetName)) {
+    return [];
+  }
+
+  const hasMediaTab = tabsMap.has(MEDIA_SHEET_NAME);
+  const ranges = [`ranges=${buildSheetRange(summarySheetName, 'A2:Q')}`];
+  if (hasMediaTab) {
+    ranges.push(`ranges=${buildSheetRange(MEDIA_SHEET_NAME, 'A2:D')}`);
+  }
+
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${ranges.join('&')}`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw buildSheetsApiError('ไม่สามารถอ่านข้อมูลจาก Google Sheet ได้', res.status, errorData);
+  }
+
+  const data = await res.json();
+  const valueRanges: Array<{ values?: string[][] }> = data.valueRanges || [];
+  const mainRows = valueRanges[0]?.values || [];
+  const mediaRows = hasMediaTab ? valueRanges[1]?.values || [] : [];
+
+  const mediaById = new Map<string, { photoUrl: string; signatureUrl: string; updatedAt?: string }>();
+  for (const row of mediaRows) {
+    const id = String(row?.[0] || '').trim();
+    if (!id) continue;
+    mediaById.set(id, {
+      photoUrl: String(row?.[1] || '').trim(),
+      signatureUrl: String(row?.[2] || '').trim(),
+      updatedAt: String(row?.[3] || '').trim() || undefined,
+    });
+  }
+
+  const classroomsList = lookups?.classrooms && lookups.classrooms.length > 0 ? lookups.classrooms : DEFAULT_CLASSROOMS;
+  const periodsList = lookups?.periods && lookups.periods.length > 0 ? lookups.periods : DEFAULT_PERIODS;
+  const studentsList = lookups?.students || [];
+
+  const logs: TeachingLog[] = [];
+  mainRows.forEach((row, index) => {
+    if (!row || row.length < 7) return;
+    const dateStr = normalizeSheetDate(String(row[0] || ''));
+    const classroomName = String(row[6] || '').trim();
+    const subject = String(row[5] || '').trim();
+    const teacherName = String(row[7] || '').trim();
+    if (!dateStr || (!subject && !teacherName && !classroomName)) return;
+
+    const timeStr = normalizeSheetTime(String(row[1] || ''));
+    const periodName = String(row[2] || '').trim();
+    const periodTime = String(row[3] || '').trim();
+    const teachingTypeRaw = String(row[4] || '').trim();
+    const rawEmail = String(row[8] || '').trim();
+    const teacherEmail = rawEmail && rawEmail !== '-' ? rawEmail : '';
+
+    const totalStudents = Math.max(0, Number(row[9]) || 0);
+    const presentStudents = Math.max(0, Number(row[10]) || 0);
+    const absentCount = Math.max(0, Number(row[11]) || 0);
+    const absentRaw = String(row[12] || '').trim();
+    const topicRaw = String(row[13] || '').trim();
+    const topic = topicRaw === '-' ? '' : topicRaw;
+
+    const classroomMatch = classroomsList.find((c) => c.name === classroomName);
+    const classroomId = classroomMatch?.id || classroomName;
+
+    const periodMatch =
+      periodsList.find((p) => p.name === periodName) ||
+      periodsList.find((p) => p.id === Number((periodName.match(/\d+/) || ['0'])[0]));
+    const periodId = periodMatch?.id || Number((periodName.match(/\d+/) || ['1'])[0]) || 1;
+
+    const rawId = String(row[16] || '').trim();
+    const logId = rawId || `SHEET-${dateStr}-p${periodId}-${classroomId}-${index + 2}`;
+
+    const isSubstitute = teachingTypeRaw.startsWith('สอนแทน');
+    const subMatch = teachingTypeRaw.match(/\(แทน\s+([^)]+)\)/);
+    const substituteForTeacherName = isSubstitute && subMatch ? subMatch[1].trim() : undefined;
+
+    const absentStudentNames =
+      !absentRaw || absentRaw === '- ไม่มี -'
+        ? []
+        : absentRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+    const roomStudents = studentsList.filter((s) => s.classroomId === classroomId);
+    const absentStudentIds: string[] = [];
+    absentStudentNames.forEach((entry, idx) => {
+      const codeMatch = entry.match(/^เลขที่\s*([^:]+):\s*(.+)$/);
+      const code = codeMatch ? codeMatch[1].trim() : '';
+      const name = codeMatch ? codeMatch[2].trim() : entry;
+      const found = roomStudents.find(
+        (s) => (code && s.code === code) || s.name.trim() === name
+      );
+      absentStudentIds.push(found?.id || `sheet-abs-${logId}-${idx}`);
+    });
+    while (absentStudentIds.length < absentCount) {
+      absentStudentIds.push(`sheet-abs-${logId}-${absentStudentIds.length}`);
+    }
+
+    const media = mediaById.get(logId);
+    const isoTimestamp = `${dateStr}T${timeStr.length === 5 ? timeStr : '08:00'}:00.000Z`;
+
+    logs.push({
+      id: logId,
+      createdAt: isoTimestamp,
+      updatedAt: media?.updatedAt || isoTimestamp,
+      date: dateStr,
+      time: timeStr,
+      periodId,
+      periodName: periodName || `คาบที่ ${periodId}`,
+      periodTime: periodTime || periodMatch?.time || '',
+      teachingType: isSubstitute ? 'substitute' : 'normal',
+      substituteForTeacherName,
+      subject,
+      classroomId,
+      classroomName,
+      teacherName,
+      teacherEmail,
+      totalStudents,
+      presentStudents,
+      absentStudentIds,
+      absentStudentNames,
+      topic,
+      photoUrl: media?.photoUrl || '',
+      signatureUrl: media?.signatureUrl || '',
+      syncedToGoogleSheets: true,
+      googleSheetsRowId: index + 2,
+    });
+  });
+
+  return logs;
 }
 
 export async function checkSpreadsheetAccess(accessToken: string, spreadsheetId: string): Promise<boolean> {
