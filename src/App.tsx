@@ -21,21 +21,17 @@ import {
   fetchTeachingLogsFromSheet,
 } from './services/googleSheets';
 import {
-  subscribeSchoolConfig,
+  fetchSchoolConfigFromFirestore,
   saveSchoolConfigToFirestore,
-  subscribeStudents,
-  saveStudentsToFirestore,
   fetchStudentsFromFirestore,
+  fetchTeachersFromFirestore,
   subscribeTeachingLogs,
   fetchTeachingLogsAndTombstonesFromFirestore,
   saveTeachingLogToFirestore,
   markTeachingLogDeletedInFirestore,
   deleteTeachingLogFromFirestore,
   updateLogSyncStatusInFirestore,
-  subscribeTeachers,
-  saveTeachersToFirestore,
   ensureBundledRostersMigrated,
-  testFirestoreConnection,
   subscribeFirestoreQuotaStatus,
   getFirestoreQuotaStatus,
   FirestoreQuotaStatus,
@@ -46,7 +42,7 @@ import { SecureTeacherLogin } from './components/SecureTeacherLogin';
 import { ShareQrModal } from './components/ShareQrModal';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 import { lazyWithRetry } from './utils/lazyWithRetry';
-import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2, AlertTriangle } from 'lucide-react';
+import { Wifi, WifiOff, CloudUpload, CheckCircle2, Loader2, AlertTriangle, Clock } from 'lucide-react';
 
 const TeacherLogForm = lazyWithRetry(() =>
   import('./components/TeacherLogForm').then((m) => ({ default: m.TeacherLogForm }))
@@ -75,7 +71,19 @@ const STORAGE_KEYS = {
   DELETED_TOMBSTONES: 'teacher_app_deleted_log_tombstones_v1',
   LOGS_CLEARED_AT: 'teacher_app_logs_cleared_at_v1',
   PENDING_CLOUD_LOGS: 'teacher_app_pending_firestore_logs_v1',
+  MASTER_SYNC_META: 'teacher_app_master_sync_meta_v1',
 };
+
+const MASTER_CONFIG_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours: skips Firestore reads on returning teacher opens
+const TEACHER_LOGS_FETCH_COOLDOWN_MS = 3 * 60 * 1000; // 3 minutes between teacher history fetches
+
+function getRecentCutoffDateStr(daysBack = 30): string {
+  const dt = new Date();
+  dt.setDate(dt.getDate() - daysBack);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+    dt.getDate()
+  ).padStart(2, '0')}`;
+}
 
 function getIsoMs(iso?: string | null): number {
   if (!iso) return 0;
@@ -127,6 +135,8 @@ export default function App() {
   const [firestoreQuotaStatus, setFirestoreQuotaStatus] = useState<FirestoreQuotaStatus>(() =>
     getFirestoreQuotaStatus()
   );
+  const [isAfterFourPm, setIsAfterFourPm] = useState<boolean>(() => new Date().getHours() >= 16);
+  const [dismissedAfternoonCount, setDismissedAfternoonCount] = useState<number | null>(null);
 
   const deletedTombstonesRef = useRef<Map<string, DeletedLogTombstone>>((() => {
     const map = new Map<string, DeletedLogTombstone>();
@@ -205,6 +215,7 @@ export default function App() {
   const lastInteractiveLoginAtRef = useRef<number>(0);
   const isLoginSyncRunningRef = useRef<boolean>(false);
   const isPullingSheetRef = useRef<boolean>(false);
+  const lastLogsFetchAtRef = useRef<number>(0);
   const loginSyncBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Auth state (restores optimistically from localStorage on frame 1 so app opens immediately)
@@ -326,6 +337,9 @@ export default function App() {
     return localStorage.getItem(STORAGE_KEYS.TEACHER_NAME) || 'นายลุกมาน ดอเลาะ';
   });
 
+  const studentsRef = useRef<Student[]>(students);
+  studentsRef.current = students;
+
   const teachersRef = useRef<Teacher[]>(teachers);
   useEffect(() => {
     teachersRef.current = teachers;
@@ -368,7 +382,11 @@ export default function App() {
 
   const firestoreLogScope = useMemo<FirestoreLogScope>(() => {
     if (isAdmin || UNASSIGNED_HOMEROOM_TEST_EMAILS.has(userEmail)) {
-      return { role: 'admin', email: googleUser?.email || userEmail };
+      return {
+        role: 'admin',
+        email: googleUser?.email || userEmail,
+        sinceDate: getRecentCutoffDateStr(30),
+      };
     }
     if (homeroomClassroomId) {
       return {
@@ -617,6 +635,35 @@ export default function App() {
     });
   };
 
+  const upsertCloudLogCache = (log: TeachingLog) => {
+    const clean = stripTombstoneFields(log);
+    const idx = cloudLogsRef.current.findIndex((item) => item.id === clean.id);
+    if (idx >= 0) {
+      cloudLogsRef.current = [
+        ...cloudLogsRef.current.slice(0, idx),
+        clean,
+        ...cloudLogsRef.current.slice(idx + 1),
+      ];
+    } else {
+      cloudLogsRef.current = [clean, ...cloudLogsRef.current];
+    }
+  };
+
+  const upsertSheetLogCache = (log: TeachingLog) => {
+    if (!hasSheetDataRef.current) return;
+    const clean = stripTombstoneFields(log);
+    const idx = sheetLogsRef.current.findIndex((item) => item.id === clean.id);
+    if (idx >= 0) {
+      sheetLogsRef.current = [
+        ...sheetLogsRef.current.slice(0, idx),
+        clean,
+        ...sheetLogsRef.current.slice(idx + 1),
+      ];
+    } else {
+      sheetLogsRef.current = [clean, ...sheetLogsRef.current];
+    }
+  };
+
   const flushPendingLogsToFirestore = async (forceRetry = false) => {
     if (isFlushingPendingCloudRef.current) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -631,15 +678,14 @@ export default function App() {
         if (!forceRetry && getFirestoreQuotaStatus().writeExhausted) break;
         const ok = await saveTeachingLogToFirestore(pendingLog, forceRetry).catch(() => false);
         if (ok) {
+          upsertCloudLogCache(pendingLog);
           fetch('/api/logs', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(pendingLog),
           }).catch(() => {});
-          if (hasCloudSnapshotRef.current) {
-            pendingLocalUpsertsRef.current.delete(pendingLog.id);
-            changed = true;
-          }
+          pendingLocalUpsertsRef.current.delete(pendingLog.id);
+          changed = true;
         }
       }
       if (changed) {
@@ -865,9 +911,17 @@ export default function App() {
           ...log,
           syncedToGoogleSheets: true,
         };
-        pendingLocalUpsertsRef.current.set(syncedLog.id, syncedLog);
+        upsertSheetLogCache(syncedLog);
+        const savedSyncFlag = await updateLogSyncStatusInFirestore(log.id, true);
+        if (savedSyncFlag) {
+          upsertCloudLogCache(syncedLog);
+          pendingLocalUpsertsRef.current.delete(syncedLog.id);
+          persistPendingUpserts();
+        } else {
+          pendingLocalUpsertsRef.current.set(syncedLog.id, syncedLog);
+          persistPendingUpserts();
+        }
         reconcileLogsState();
-        await updateLogSyncStatusInFirestore(log.id, true);
         fetch(`/api/logs/${log.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -1177,27 +1231,125 @@ export default function App() {
     listenersAttachedRef.current = false;
   };
 
-  const attachFirestoreListeners = (forceReattach = false) => {
-    if (!forceReattach && listenersAttachedRef.current) return;
-    detachFirestoreListeners();
-    listenersAttachedRef.current = true;
+  // Version-gated master config/roster sync: uses 4h local TTL & only reads students/teachers bundles when changed!
+  const syncMasterDataIfNeeded = async (force = false) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    let meta: {
+      lastCheckedAt?: number;
+      studentRosterUpdatedAt?: string;
+      teachersUpdatedAt?: string;
+    } = {};
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.MASTER_SYNC_META);
+      if (raw) meta = JSON.parse(raw) || {};
+    } catch {}
 
-    testFirestoreConnection();
-    const unsubConfig = subscribeSchoolConfig(applyCloudConfig);
-    const unsubStudents = subscribeStudents(applyCloudStudents);
-    const unsubTeachers = subscribeTeachers(applyCloudTeachers);
-    cloudUnsubsRef.current = [unsubConfig, unsubStudents, unsubTeachers];
-    attachScopedLogsListener(firestoreLogScopeRef.current);
+    const withinTtl =
+      !force &&
+      meta.lastCheckedAt &&
+      Date.now() - meta.lastCheckedAt < MASTER_CONFIG_CACHE_TTL_MS &&
+      Boolean(configRef.current.spreadsheetId);
+    if (withinTtl) return;
+
+    const cloudConfig = await fetchSchoolConfigFromFirestore(force);
+    if (!cloudConfig) return;
+    applyCloudConfig(cloudConfig);
+
+    const nextStudentVer = cloudConfig.studentRosterUpdatedAt || '';
+    const nextTeacherVer = cloudConfig.teachersUpdatedAt || '';
+    const shouldFetchStudents =
+      Boolean(nextStudentVer && nextStudentVer !== meta.studentRosterUpdatedAt) ||
+      studentsRef.current.length < DEFAULT_STUDENTS.length;
+    const shouldFetchTeachers =
+      Boolean(nextTeacherVer && nextTeacherVer !== meta.teachersUpdatedAt) ||
+      teachersRef.current.length < DEFAULT_TEACHERS.length;
+
+    const [fetchedStudents, fetchedTeachers] = await Promise.all([
+      shouldFetchStudents ? fetchStudentsFromFirestore(force) : Promise.resolve(null),
+      shouldFetchTeachers ? fetchTeachersFromFirestore(force) : Promise.resolve(null),
+    ]);
+
+    if (Array.isArray(fetchedStudents) && fetchedStudents.length > 0) {
+      applyCloudStudents(fetchedStudents);
+    }
+    if (Array.isArray(fetchedTeachers) && fetchedTeachers.length > 0) {
+      applyCloudTeachers(fetchedTeachers);
+    }
+
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.MASTER_SYNC_META,
+        JSON.stringify({
+          lastCheckedAt: Date.now(),
+          studentRosterUpdatedAt: nextStudentVer || meta.studentRosterUpdatedAt || '',
+          teachersUpdatedAt: nextTeacherVer || meta.teachersUpdatedAt || '',
+        })
+      );
+    } catch {}
   };
 
-  // Re-scope only teachingLogs listener cleanly if role/homeroomClassroomId resolves after auth
-  useEffect(() => {
-    if (!googleUser || !listenersAttachedRef.current) return;
-    const nextKey = JSON.stringify(firestoreLogScope);
-    if (nextKey !== activeLogScopeKeyRef.current) {
-      attachScopedLogsListener(firestoreLogScope);
+  // Quota-minimal log synchronization:
+  // - Admin on dashboard/history: real-time recent 30-day listener (detaches on form/settings tabs!)
+  // - Homeroom/Normal teachers: NO persistent background listeners; fetches scoped logs only when viewing dashboard/history
+  const syncLogsForActiveView = async (force = false) => {
+    if (!googleUser) return;
+    const scope = firestoreLogScopeRef.current;
+    const needsViewData =
+      currentTab === 'dashboard' || currentTab === 'history';
+
+    if (scope.role === 'admin' && needsViewData) {
+      const nextKey = JSON.stringify(scope);
+      if (force || !logsUnsubRef.current || activeLogScopeKeyRef.current !== nextKey) {
+        attachScopedLogsListener(scope);
+      }
+      listenersAttachedRef.current = true;
+      return;
     }
-  }, [googleUser, firestoreLogScope]);
+
+    // Detach any real-time listener when not on admin viewing tab
+    detachLogsListener();
+    listenersAttachedRef.current = false;
+
+    if (!needsViewData) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    const cooldown = scope.role === 'homeroom' ? 2 * 60 * 1000 : TEACHER_LOGS_FETCH_COOLDOWN_MS;
+    if (!force && Date.now() - lastLogsFetchAtRef.current < cooldown) return;
+    lastLogsFetchAtRef.current = Date.now();
+
+    const cloudResult = await fetchTeachingLogsAndTombstonesFromFirestore(scope);
+    if (!getFirestoreQuotaStatus().readExhausted) {
+      hasCloudSnapshotRef.current = true;
+      cloudLogsRef.current = cloudResult.activeLogs;
+      ingestIncomingTombstones(cloudResult.tombstones);
+      reconcileLogsState();
+    } else if (accessToken && configRef.current.spreadsheetId) {
+      await pullLogsFromGoogleSheet(accessToken, { silent: true });
+    }
+  };
+
+  const attachFirestoreListeners = (forceReattach = false) => {
+    void syncMasterDataIfNeeded(forceReattach);
+    void syncLogsForActiveView(forceReattach);
+  };
+
+  // Track active tab & role scope: only keep real-time listener active when Admin views dashboard/history,
+  // and lazy-fetch scoped logs only when teachers/homeroom actually open history/dashboard!
+  useEffect(() => {
+    if (!googleUser) return;
+    void syncLogsForActiveView(false);
+  }, [googleUser, currentTab, firestoreLogScope]);
+
+  // Monitor 16:00 น. (end-of-day upload reminder time) once per minute
+  useEffect(() => {
+    const checkClock = () => {
+      const afterFour = new Date().getHours() >= 16;
+      setIsAfterFourPm(afterFour);
+    };
+    checkClock();
+    const timer = setInterval(checkClock, 60000);
+    return () => clearInterval(timer);
+  }, []);
 
   const pullLogsFromGoogleSheet = async (
     tokenOverride?: string | null,
@@ -1251,7 +1403,7 @@ export default function App() {
   }, [googleUser, accessToken, config.spreadsheetId, isOnline, firestoreQuotaStatus.readExhausted, isAdmin, isHomeroomTeacher]);
 
   // Automatic database sync triggered on every login (interactive sign-in or restored auth session)
-  // Uses Firestore persistentLocalCache + scoped listeners + free Google Sheet sync to avoid burning Read Units.
+  // Zero background listeners for normal teachers + version-gated master check to minimize Firebase Read Units.
   const syncDatabaseOnLogin = async (
     user: any,
     options: { accessTokenOverride?: string | null; reason: 'interactive-login' | 'session-login' }
@@ -1278,11 +1430,10 @@ export default function App() {
       });
     }
 
-    // Attach role-scoped Firestore listeners once authenticated
-    const shouldReattach = !listenersAttachedRef.current || (isInteractive && Boolean(getFirestoreQuotaStatus().readExhausted));
-    attachFirestoreListeners(shouldReattach);
-
     try {
+      // Version-gated config/roster sync (0 Firestore reads if within 4h TTL & unchanged)
+      await syncMasterDataIfNeeded(isInteractive && userIsAdmin);
+
       // Pull backup snapshot from central Express server (0 Firestore Read Units)
       try {
         const serverRes = await fetch('/api/app-data', { cache: 'no-store' });
@@ -1296,6 +1447,9 @@ export default function App() {
 
       // Flush any locally saved offline/pending logs up to Firestore & central server on login
       await flushPendingLogsToFirestore(true);
+
+      // Only attach real-time listener if Admin is on dashboard/history (0 background listeners for teachers!)
+      await syncLogsForActiveView(isInteractive);
 
       // Refresh Thai teacher name using the latest synced roster
       const latestName = resolveThaiTeacherName(user, teachersRef.current);
@@ -1317,7 +1471,7 @@ export default function App() {
         }
       }
 
-      // Sync any unsynced logs/deletes with Google Sheet AND pull latest logs from Google Sheet for free!
+      // Sync any unsynced logs/deletes with Google Sheet; pull from Sheet for free when quota hit or on admin view
       let sheetSyncedCount = 0;
       let sheetPulledCount = 0;
       const effectiveToken = options.accessTokenOverride ?? accessToken;
@@ -1327,7 +1481,10 @@ export default function App() {
           spreadsheetIdOverride: configRef.current.spreadsheetId,
           sheetNameOverride: configRef.current.sheetName,
         });
-        if (getFirestoreQuotaStatus().readExhausted || userIsAdmin || isInteractive) {
+        if (
+          getFirestoreQuotaStatus().readExhausted ||
+          (userIsAdmin && (currentTab === 'dashboard' || currentTab === 'history'))
+        ) {
           sheetPulledCount = await pullLogsFromGoogleSheet(effectiveToken, { silent: true });
         }
       }
@@ -1541,76 +1698,68 @@ export default function App() {
     reconcileLogsState();
   };
 
-  // Log operations (immediate Google Sheet upsert/update, Firestore cloud persistence, and server backup)
+  // Log operations: local-first (zero interruption), Sheet-first when online (single Firestore write!), plus server backup
   const handleSaveLog = async (newLog: TeachingLog) => {
     const nowIso = new Date().toISOString();
-    const stampedLog: TeachingLog = {
+    let workingLog: TeachingLog = {
       ...stripTombstoneFields(newLog),
       updatedAt: newLog.updatedAt || newLog.createdAt || nowIso,
     };
 
-    if (deletedTombstonesRef.current.has(stampedLog.id)) {
-      deletedTombstonesRef.current.delete(stampedLog.id);
+    if (deletedTombstonesRef.current.has(workingLog.id)) {
+      deletedTombstonesRef.current.delete(workingLog.id);
       persistTombstones();
     }
-    pendingLocalUpsertsRef.current.set(stampedLog.id, stampedLog);
+    pendingLocalUpsertsRef.current.set(workingLog.id, workingLog);
     persistPendingUpserts();
     reconcileLogsState();
 
-    // 1. Save to Google Cloud Firestore (instantly seen by Admin and teachers across all devices)
-    const firestoreSavePromise = saveTeachingLogToFirestore(stampedLog).catch((err) => {
-      console.warn('Failed to save log to Firestore:', err);
-      return false;
-    });
-
-    // 2. Backup to central server
-    fetch('/api/logs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(stampedLog),
-    }).catch((err) => console.warn('Failed to post log to server:', err));
-
-    const savedToFirestore = await firestoreSavePromise;
-    if (savedToFirestore && hasCloudSnapshotRef.current) {
-      pendingLocalUpsertsRef.current.delete(stampedLog.id);
-      persistPendingUpserts();
-    }
-
-    // 3. Immediate automatic sync to central Google Sheet (upsert in-place prevents duplicates)
-    if (!stampedLog.syncedToGoogleSheets && accessToken && config.spreadsheetId) {
+    if (workingLog.syncedToGoogleSheets) {
+      upsertSheetLogCache(workingLog);
+    } else if (accessToken && config.spreadsheetId && navigator.onLine) {
       try {
         await updateTeachingLogInSheet(
           accessToken,
           config.spreadsheetId,
-          stampedLog,
+          workingLog,
           config.sheetName || 'บันทึกการสอน'
         );
-        const syncedLog: TeachingLog = {
-          ...stampedLog,
+        workingLog = {
+          ...workingLog,
           syncedToGoogleSheets: true,
         };
-        pendingLocalUpsertsRef.current.set(syncedLog.id, syncedLog);
+        upsertSheetLogCache(workingLog);
+        pendingLocalUpsertsRef.current.set(workingLog.id, workingLog);
         persistPendingUpserts();
         reconcileLogsState();
-        await updateLogSyncStatusInFirestore(syncedLog.id, true);
-        if (savedToFirestore && hasCloudSnapshotRef.current) {
-          pendingLocalUpsertsRef.current.delete(syncedLog.id);
-          persistPendingUpserts();
-        }
-        fetch(`/api/logs/${syncedLog.id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ syncedToGoogleSheets: true, updatedAt: syncedLog.updatedAt }),
-        }).catch(() => {});
       } catch (err: any) {
-        console.warn('Direct sheet sync in handleSaveLog failed (queued for auto-retry):', err);
+        console.warn('Direct sheet sync in handleSaveLog failed (queued locally for 16:00/auto-retry):', err);
         if (err?.status === 401 || err?.status === 403) {
           sheetAuthErrorCacheRef.current.set(
-            `upsert:${stampedLog.id}`,
-            stampedLog.updatedAt || stampedLog.createdAt || ''
+            `upsert:${workingLog.id}`,
+            workingLog.updatedAt || workingLog.createdAt || ''
           );
         }
       }
+    }
+
+    // 2. Backup to central server (non-blocking)
+    fetch('/api/logs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(workingLog),
+    }).catch((err) => console.warn('Failed to post log to server:', err));
+
+    // 3. Single compact write to Google Cloud Firestore (never interrupts teacher if quota reached)
+    const savedToFirestore = await saveTeachingLogToFirestore(workingLog).catch((err) => {
+      console.warn('Failed to save log to Firestore (kept safely in local queue):', err);
+      return false;
+    });
+    if (savedToFirestore) {
+      upsertCloudLogCache(workingLog);
+      pendingLocalUpsertsRef.current.delete(workingLog.id);
+      persistPendingUpserts();
+      reconcileLogsState();
     }
   };
 
@@ -1648,7 +1797,8 @@ export default function App() {
     }).catch((err) => console.warn('Failed to update log on server:', err));
 
     const updatedInFirestore = await firestoreSavePromise;
-    if (updatedInFirestore && hasCloudSnapshotRef.current) {
+    if (updatedInFirestore) {
+      upsertCloudLogCache(stampedLog);
       pendingLocalUpsertsRef.current.delete(stampedLog.id);
       persistPendingUpserts();
     }
@@ -1671,14 +1821,17 @@ export default function App() {
           ...stampedLog,
           syncedToGoogleSheets: true,
         };
-        pendingLocalUpsertsRef.current.set(syncedLog.id, syncedLog);
-        persistPendingUpserts();
-        reconcileLogsState();
-        await updateLogSyncStatusInFirestore(syncedLog.id, true);
-        if (updatedInFirestore && hasCloudSnapshotRef.current) {
+        upsertSheetLogCache(syncedLog);
+        const updatedFlagInFirestore = await updateLogSyncStatusInFirestore(syncedLog.id, true);
+        if (updatedInFirestore && updatedFlagInFirestore) {
+          upsertCloudLogCache(syncedLog);
           pendingLocalUpsertsRef.current.delete(syncedLog.id);
           persistPendingUpserts();
+        } else {
+          pendingLocalUpsertsRef.current.set(syncedLog.id, syncedLog);
+          persistPendingUpserts();
         }
+        reconcileLogsState();
         fetch(`/api/logs/${syncedLog.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -1869,6 +2022,59 @@ export default function App() {
           </div>
         </div>
       </div>
+
+      {/* 16:00 END-OF-DAY UPLOAD REMINDER (Only shown after 16:00 when unsynced local records remain) */}
+      {isAfterFourPm &&
+        (unsyncedTotal > 0 || pendingLocalUpsertsRef.current.size > 0) &&
+        dismissedAfternoonCount !== unsyncedTotal + pendingLocalUpsertsRef.current.size && (
+          <div className="bg-indigo-50 border-b border-indigo-200 text-indigo-950 text-xs px-3 py-2.5">
+            <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <Clock className="w-4 h-4 text-indigo-600 flex-shrink-0 mt-0.5" />
+                <div className="leading-snug">
+                  <span className="font-bold">
+                    แจ้งเตือนหลังเลิกเรียน (16.00 น.): มีบันทึกการสอนรออัปโหลดเข้าส่วนกลาง{' '}
+                    {Math.max(unsyncedTotal, pendingLocalUpsertsRef.current.size)} คาบ
+                  </span>
+                  <span className="block text-[11px] text-indigo-800">
+                    ข้อมูลถูกบันทึกเก็บไว้ในเครื่องอย่างปลอดภัยแล้ว กดปุ่มเพื่อเชื่อมต่อเน็ตและส่งข้อมูลเข้า Google Sheet / ระบบกลางได้ทันที
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!accessToken && config.spreadsheetId) {
+                      void handleGoogleSignIn();
+                    } else {
+                      void flushPendingLogsToFirestore(true);
+                      void triggerAutoSync();
+                    }
+                  }}
+                  disabled={autoSyncState.isSyncing || isSigningIn}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-[11px] transition cursor-pointer disabled:opacity-60"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  <span>
+                    {!accessToken && config.spreadsheetId
+                      ? 'เชื่อมต่อและอัปโหลดตอนนี้'
+                      : 'อัปโหลดเข้าส่วนกลางตอนนี้'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDismissedAfternoonCount(unsyncedTotal + pendingLocalUpsertsRef.current.size)
+                  }
+                  className="px-2 py-1 text-[11px] text-indigo-600 hover:text-indigo-800 font-semibold cursor-pointer"
+                >
+                  ปิดชั่วคราว
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
       {/* FREE GOOGLE SHEET FALLBACK / FIRESTORE QUOTA BANNER (Admin only) */}
       {isAdmin && firestoreQuotaStatus.exhausted && (

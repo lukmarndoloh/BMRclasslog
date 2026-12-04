@@ -323,13 +323,24 @@ export async function saveStudentsToFirestore(
   }));
 
   try {
+    const nowIso = new Date().toISOString();
     const bundleRef = doc(db, 'school_config', STUDENTS_BUNDLE_DOC_ID);
-    await setDoc(bundleRef, {
-      students: cleanStudents,
-      totalCount: cleanStudents.length,
-      updatedAt: new Date().toISOString(),
-      updatedBy: adminEmail,
-    });
+    await Promise.all([
+      setDoc(bundleRef, {
+        students: cleanStudents,
+        totalCount: cleanStudents.length,
+        updatedAt: nowIso,
+        updatedBy: adminEmail,
+      }),
+      setDoc(
+        doc(db, 'school_config', CONFIG_DOC_ID),
+        {
+          studentRosterUpdatedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ),
+    ]);
     clearWriteQuotaExhausted();
     return cleanStudents.length;
   } catch (err) {
@@ -391,13 +402,24 @@ export async function saveTeachersToFirestore(
   });
 
   try {
+    const nowIso = new Date().toISOString();
     const bundleRef = doc(db, 'school_config', TEACHERS_BUNDLE_DOC_ID);
-    await setDoc(bundleRef, {
-      teachers: cleanTeachers,
-      totalCount: cleanTeachers.length,
-      updatedAt: new Date().toISOString(),
-      updatedBy: adminEmail,
-    });
+    await Promise.all([
+      setDoc(bundleRef, {
+        teachers: cleanTeachers,
+        totalCount: cleanTeachers.length,
+        updatedAt: nowIso,
+        updatedBy: adminEmail,
+      }),
+      setDoc(
+        doc(db, 'school_config', CONFIG_DOC_ID),
+        {
+          teachersUpdatedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ),
+    ]);
     clearWriteQuotaExhausted();
     return cleanTeachers.length;
   } catch (err) {
@@ -527,11 +549,15 @@ export interface FirestoreLogScope {
   email?: string;
   teacherName?: string;
   classroomId?: string;
+  sinceDate?: string; // Optional YYYY-MM-DD lower bound (used for admin recent-window reads)
 }
 
 function buildScopedTeachingLogQueries(scope?: FirestoreLogScope): Query<DocumentData>[] {
   const logsColRef = collection(db, 'teachingLogs');
   if (!scope || scope.role === 'admin') {
+    if (scope?.sinceDate) {
+      return [query(logsColRef, where('date', '>=', scope.sinceDate))];
+    }
     return [logsColRef];
   }
 
@@ -780,8 +806,8 @@ export async function deleteTeachingLogFromFirestore(logId: string): Promise<voi
 export async function updateLogSyncStatusInFirestore(
   logId: string,
   syncedToGoogleSheets: boolean
-): Promise<void> {
-  if (quotaStatus.writeExhausted) return;
+): Promise<boolean> {
+  if (quotaStatus.writeExhausted) return false;
   try {
     const logDocRef = doc(db, 'teachingLogs', logId);
     await setDoc(
@@ -793,8 +819,10 @@ export async function updateLogSyncStatusInFirestore(
       { merge: true }
     );
     clearWriteQuotaExhausted();
+    return true;
   } catch (err) {
     checkAndMarkQuotaError(err, 'updateLogSyncStatusInFirestore', OperationType.UPDATE, `teachingLogs/${logId}`);
+    return false;
   }
 }
 

@@ -88,4 +88,6 @@ export interface AppConfig {
   periods?: Period[];
   classrooms?: Classroom[];
   dataVersion?: string;
+  studentRosterUpdatedAt?: string;
+  teachersUpdatedAt?: string;
 }
